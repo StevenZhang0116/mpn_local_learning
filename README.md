@@ -76,7 +76,7 @@ initialization and sees the same data. One invocation writes one run ID,
 `<model>_<task>_<YYYYMMDD_HHMMSS>_<hash>`, shared by `figure/`, `figure_data/`,
 `checkpoints/` and `log/`; `python scripts/training/train_mpn.py --help` lists every flag.
 
-### Sparse MP-layer inputs (top-k routing)
+### Sparse MP-layer inputs (top-k and grouped top-1 routing)
 
 With `--mp-input-routing top<k>_abs` (`top1_abs`, `top4_abs`, …), each MP layer
 keeps the `k` largest absolute components of its input per sample and time step,
@@ -99,6 +99,23 @@ With `k > 1` the components active at the same step couple, the weight trace gai
 off-diagonal entries, and `local_diag_rflo` is an approximation again. `k` is then
 a dial between the regime where the diagonal trace is exact (`k = 1`) and the dense
 network (`k` at least the layer width).
+
+Use `--mp-input-routing group8_top1_abs` to give each MP layer eight parallel
+groups. Each input group chooses one signed largest-magnitude component per
+sample and time step. An output row connects only to the corresponding input
+group, so up to eight features can reach the layer while each row still has
+one active input. This preserves the uncapped diagonal MP weight eligibility
+within each layer. Cross-layer temporal credit follows `--cross-layer-steps`.
+
+`group1_top1_abs` reproduces `top1_abs`. For a square layer of width 128,
+`group128_top1_abs` gives 128 independent scalar MP branches. Groups are
+contiguous and fixed across time, with any extra input or output units assigned
+one each to the first groups. Every MP layer needs at least G inputs and G
+outputs. Optional RMS normalization acts within groups. Residual skips carry the
+original stream, and the input embedding and output readout keep their original
+connectivity. Weight and trace tensors retain their dense shapes for checkpoint
+and diagnostic compatibility. Cross-group entries do not contribute to MP
+reads, writes, or weight gradients.
 
 ```bash
 python scripts/training/train_mpn.py --net dmpn --task wh_mid --hidden 16 16 \

@@ -214,7 +214,8 @@ ACTIVATION = "tanh"
 # dense). The forward read, the Hebbian write and the eligibility use the routed
 # vector; the residual skip carries the full stream. With top1_abs (and no RFLO
 # gain cap) local_diag_rflo's MP weight eligibility equals local_exact_rowlocal's;
-# k > 1 does not have that property. --mp-input-routing on CLI.
+# group<G>_top1_abs retains that property within each fixed input/output group.
+# Global k > 1 does not have that property. --mp-input-routing on CLI.
 MP_INPUT_ROUTING = "dense"
 # Identity skip around each MP block: h_{n+1} = h_n + RESIDUAL_SCALE * act(z_n)
 # (dmpn only). A same-time, parameter-free, memoryless op — it stays fully local (the
@@ -694,13 +695,15 @@ def parse_arguments(argv=None):
                    help="activation of the input embedding and of every MP layer (the readout "
                         "is linear). Every rule uses the same one: BPTT by autograd, the local "
                         "rules through its derivative. Default: %(default)s.")
-    g.add_argument("--mp-input-routing", default=MP_INPUT_ROUTING, metavar="{dense,top<k>_abs}",
+    g.add_argument("--mp-input-routing", default=MP_INPUT_ROUTING, metavar="{dense,top<k>_abs,group<G>_top1_abs}",
                    help="presynaptic routing in every MP layer. top<k>_abs (top1_abs, top4_abs, "
                         "...) keeps the k signed largest-magnitude components per sample and time "
                         "step after any RMS norm (lower index on ties) and zeroes the rest; a "
-                        "layer whose input has k or fewer components is left dense. The residual "
-                        "skip carries the original stream. Only top1_abs makes local_diag_rflo's "
-                        "MP weight eligibility equal local_exact_rowlocal's. Default: %(default)s.")
+                        "layer whose input has k or fewer components is left dense. "
+                        "group<G>_top1_abs selects one winner per fixed input/output group "
+                        "(e.g. group8_top1_abs). Each MP row connects only to its own group. "
+                        "Both top-1 modes give exact within-layer diagonal weight eligibility "
+                        "with an uncapped trace. Default: %(default)s.")
     g.add_argument("--mp-input-norm", choices=["none", "rms"], default=MP_INPUT_NORM,
                    help="per-step RMS normalization of every MP layer's presynaptic input "
                         "(x_hat = x / sqrt(mean(x^2) + eps), so ||x_hat||^2 equals the fan-in "
@@ -955,9 +958,8 @@ def validate_config(p, args):
                 "use match or an explicit input mode")
     try:
         mpn.mp_input_routing_k(args.mp_input_routing)
-    except ValueError:
-        p.error(f"--mp-input-routing must be dense or top<k>_abs with k >= 1 "
-                f"(e.g. top1_abs, top4_abs), got {args.mp_input_routing!r}")
+    except ValueError as exc:
+        p.error(f"--mp-input-routing: {exc}")
     if (args.mp_input_norm != 'none' and not args.mp_input_norm_skip_first
             and args.input_mode in ('diag_mtrace', 'paired')):
         p.error(f"--mp-input-norm {args.mp_input_norm} is not supported with --input-mode "
