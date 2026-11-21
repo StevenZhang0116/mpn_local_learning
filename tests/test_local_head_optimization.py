@@ -189,7 +189,7 @@ class TestOptimizationSurface(unittest.TestCase):
             def inspect(cfg):
                 self.assertEqual((cfg.lr, cfg.head_lr_mult, cfg.lr_schedule), (.002, 3., 'constant'))
                 self.assertEqual(cfg.build_params()[1]['lr_schedule'], 'constant')
-                cfg.fig_dir = cfg.ckpt_dir = cfg.data_dir = directory
+                cfg.fig_dir = cfg.ckpt_dir = directory
                 cfg.n_runs = 1
                 path = tc.save_config(cfg, str(Path(directory) / 'config.json'))
                 record = json.loads(Path(path).read_text())
@@ -232,7 +232,7 @@ class TestOptimizationSurface(unittest.TestCase):
             accuracy=lambda net, out, labels, m, inputs, isvalid=False:
                 float(-((out - labels) * m).pow(2).mean()))
         with tempfile.TemporaryDirectory() as directory:
-            cfg.ckpt_dir = cfg.fig_dir = cfg.data_dir = directory
+            cfg.ckpt_dir = cfg.fig_dir = directory
             log = io.StringIO()
             with contextlib.redirect_stdout(log):
                 tc.run_seed(cfg, 13, [0, 1])

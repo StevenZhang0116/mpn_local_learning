@@ -3,7 +3,7 @@
 
 """Overlay saved MPN and RNN train/test curves from --mpn-file and --rnn-file.
 
-Names (with optional .npz extension) resolve against figure_data/; explicit paths
+Names (with optional .npz extension) resolve against figure/; explicit paths
 are also accepted. Task, hidden widths, and feedback mode come from saved metadata,
 with filename parsing as a fallback for legacy files. Hidden widths, feedback,
 and plotted metric must match; different tasks produce a warning.
@@ -26,7 +26,7 @@ import train_rnn as tr   # RULE_LABEL / RULE_COLOR for the RNN rules
 
 plt.rcParams["figure.dpi"] = 110
 
-FIG_DATA_DIR = _bootstrap.ROOT / "figure_data"   # where the .npz files live
+FIG_DATA_DIR = _bootstrap.ROOT / "figure"   # where the .npz files live (beside the figures)
 FIG_OUT_DIR = _bootstrap.ROOT / "notebooks" / "compare_mpn_rnn_performance"
 
 
@@ -41,7 +41,7 @@ FIG_OUT_DIR = args.output_dir.expanduser().resolve()
 
 def resolve_npz(name):
     """Resolve a user-supplied name to an existing .npz path. Accepts a bare stem,
-    a 'name.npz', or an absolute/relative path; bare names look in figure_data/."""
+    a 'name.npz', or an absolute/relative path; bare names look in figure/."""
     name = str(name)
     if not name.endswith(".npz"):
         name += ".npz"

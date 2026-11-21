@@ -31,7 +31,7 @@ def make_fake_root(tmp):
     keep_run.mkdir()
     (keep_run / "config.json").write_text("{}")
     (root / "figure" / "a.png").write_bytes(b"p" * 10)
-    (root / "figure_data" / "a.npz").write_bytes(b"n" * 10)
+    (root / "figure" / "a.npz").write_bytes(b"n" * 10)
     (root / "log" / "a.log").write_text("log\n")
     (root / "notebooks" / "diagnose_gradients" / "r1").mkdir()
     (root / "notebooks" / "diagnose_gradients" / "r1" / "summary.json").write_text("{}")
@@ -88,7 +88,7 @@ class TestClean(unittest.TestCase):
             self.assertEqual(os.listdir(root / "checkpoints"), ["dmpn_seqmnist_20261005_000000_deadbeef0000"])
             self.assertEqual(os.listdir(root / "log"), [])
             # untouched dirs
-            self.assertEqual(os.listdir(root / "figure_data"), ["a.npz"])
+            self.assertTrue((root / "figure" / "a.npz").is_file())
             self.assertTrue((root / "figure" / "a.png").is_file())
             self.assertTrue((root / "notebooks" / "diagnose_gradients" / "r1" / "summary.json").is_file())
 

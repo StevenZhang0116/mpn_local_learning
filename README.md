@@ -45,7 +45,8 @@ Readout gradients are always exact. `--mp-type mult` (default) uses
 - `docs/` — the detailed documentation indexed below.
 - `clean.py` — deletes stale outputs (dry run by default).
 - `requirements.txt` — the packages the code imports.
-- Outputs (git-ignored): `figure/`, `figure_data/`, `checkpoints/`, `log/`.
+- Outputs (git-ignored): `figure/` (figures and the `.npz` plot data behind them),
+  `checkpoints/`, `log/`.
 
 ## Usage
 
@@ -73,8 +74,8 @@ stack (one width per MP layer). `--activation` sets the activation of the input
 embedding and the MP layers (`tanh` by default; `relu`, `softplus`, `sigmoid`,
 `linear`). Every rule in a command starts from the same
 initialization and sees the same data. One invocation writes one run ID,
-`<model>_<task>_<YYYYMMDD_HHMMSS>_<hash>`, shared by `figure/`, `figure_data/`,
-`checkpoints/` and `log/`; `python scripts/training/train_mpn.py --help` lists every flag.
+`<model>_<task>_<YYYYMMDD_HHMMSS>_<hash>`, shared by `figure/`, `checkpoints/` and
+`log/`; `python scripts/training/train_mpn.py --help` lists every flag.
 
 ### Sparse MP-layer inputs (top-k and grouped top-1 routing)
 

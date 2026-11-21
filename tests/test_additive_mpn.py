@@ -430,7 +430,7 @@ class TestAdditiveSurface(unittest.TestCase):
                 cfg.save_nets = True
                 log = io.StringIO()
                 with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stdout(log):
-                    cfg.ckpt_dir = cfg.fig_dir = cfg.data_dir = directory
+                    cfg.ckpt_dir = cfg.fig_dir = directory
                     tc.run_seed(cfg, 23, [0, 1])
                     # One recorded row (and its lr(next) line) per rule per step.
                     self.assertEqual(log.getvalue().count('lr(next)'), 2*len(RULES))
@@ -489,7 +489,7 @@ class TestAdditiveSurface(unittest.TestCase):
                 loss_and_grad=None,
                 accuracy=lambda net, out, labels, m, inputs, isvalid=False: float(-loss_fn(out, labels, m)))
             with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stdout(io.StringIO()):
-                cfg.ckpt_dir = cfg.fig_dir = cfg.data_dir = directory
+                cfg.ckpt_dir = cfg.fig_dir = directory
                 tc.run_seed(cfg, 7, [0, 1])
                 for rule in RULES:
                     path = tc.ckpt_path(cfg, rule, 7)

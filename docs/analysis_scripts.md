@@ -37,7 +37,7 @@ filename prefix before `<rule>_seed<seed>.pt`, including its trailing underscore
 `--seed` pins a saved seed; otherwise the
 newest complete seed matching the requested stem/rules is selected automatically.
 `MPN_NPZ` and `RNN_NPZ` select existing plot-data files (bare names also resolve in
-`figure_data/`). Checkpoint scripts also accept `--ckpt-dir` and `--rules`.
+`figure/`). Checkpoint scripts also accept `--ckpt-dir` and `--rules`.
 All scripts expose `--help` and `--output-dir`. Performance figures require
 ring-task settings stored in `task_params`; older checkpoints without them can
 still use `--analysis weights`. `--trials` defaults to 2,000 per task rule per

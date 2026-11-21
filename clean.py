@@ -4,8 +4,7 @@
 
 Targets (the contents of each directory; the directories themselves are kept):
     checkpoints/                           trained nets + config.json per run
-    figure/                                training figures
-    figure_data/                           the .npz behind each figure
+    figure/                                training figures and the .npz behind each
     log/                                   console logs (log/<run-id>.log)
     notebooks/compare_mpn_rnn_performance/ analysis outputs
     notebooks/diagnose_gradients/          analysis outputs
@@ -41,7 +40,6 @@ ROOT = Path(__file__).resolve().parent
 TARGET_DIRS = {
     "checkpoints": "checkpoints",
     "figure": "figure",
-    "figure_data": "figure_data",
     "log": "log",
     "compare_mpn_rnn_performance": "notebooks/compare_mpn_rnn_performance",
     "diagnose_gradients": "notebooks/diagnose_gradients",
@@ -120,7 +118,7 @@ def delete(entries):
 
 def main(argv=None, root=ROOT):
     p = argparse.ArgumentParser(
-        description="Delete stale outputs (checkpoints/, figure/, figure_data/, log/ and the "
+        description="Delete stale outputs (checkpoints/, figure/, log/ and the "
                     "notebooks/* analysis output folders). DRY RUN unless --run is given.")
     # NOTE: no argparse `choices` here — combined with nargs="*" and no argument
     # given, Python < 3.12 validates the empty default against the choices and

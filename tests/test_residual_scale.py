@@ -287,7 +287,7 @@ class TestResidualScale(unittest.TestCase):
             def inspect(cfg):
                 self.assertEqual(cfg.residual_scale, .5)
                 self.assertEqual(cfg.build_params()[2]['residual_scale'], .5)
-                cfg.fig_dir = cfg.ckpt_dir = cfg.data_dir = directory
+                cfg.fig_dir = cfg.ckpt_dir = directory
                 path = tc.save_config(cfg, str(Path(directory) / 'config.json'))
                 saved = json.loads(Path(path).read_text())
                 self.assertEqual(saved['residual_scale'], .5)

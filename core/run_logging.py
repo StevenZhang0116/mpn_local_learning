@@ -3,7 +3,7 @@
 The log opens under a timestamped name (so even argument errors are captured) and
 is renamed to the run's output ID once that is known — see rename_active_log — so
 a run's log, figure, plot data and checkpoint folder all share one name:
-    log/<run-id>.log  figure/<run-id>.png  figure_data/<run-id>.npz  checkpoints/<run-id>/
+    log/<run-id>.log  figure/<run-id>.png  figure/<run-id>.npz  checkpoints/<run-id>/
 """
 
 from contextlib import contextmanager, redirect_stderr, redirect_stdout

@@ -156,7 +156,7 @@ class TestLocalBiasMatch(unittest.TestCase):
                                    train_batch=lambda *a: (x,y,mask), accuracy=lambda *a, **k: 0.,
                                    loss_and_grad=None)
         with tempfile.TemporaryDirectory() as directory:
-            cfg.ckpt_dir = cfg.fig_dir = cfg.data_dir = directory
+            cfg.ckpt_dir = cfg.fig_dir = directory
             log = io.StringIO()
             with contextlib.redirect_stdout(log):
                 tc.run_seed(cfg, 17, [0])

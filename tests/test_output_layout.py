@@ -44,11 +44,13 @@ class TestOutputLayout(unittest.TestCase):
         with patch.multiple(train_mpn, SEED=288, _RUN_IDS={}):
             cfg = train_mpn._cfg()
             self.assertRegex(cfg.run_id, r'^dmpn_contextdelaydm1_\d{8}_\d{6}_[0-9a-f]{12}$')
-            # checkpoints/<id>/seed<N>/<rule>.pt, figure/<id>.png, figure_data/<id>.npz
-            # and log/<id>.log all use the SAME stem.
+            # checkpoints/<id>/seed<N>/<rule>.pt, figure/<id>.png, figure/<id>.npz
+            # and log/<id>.log all use the SAME stem; the plot data sits beside the figure.
             self.assertEqual(Path(tc.ckpt_path(cfg, 'bptt', 288)).parent.parent.name, cfg.run_id)
             self.assertEqual(Path(tc.fig_path(cfg)).stem, cfg.run_id)
             self.assertEqual(Path(tc.data_path(cfg)).stem, cfg.run_id)
+            self.assertEqual(Path(tc.data_path(cfg)).parent, Path(tc.fig_path(cfg)).parent)
+            self.assertEqual(Path(tc.data_path(cfg)).parent.name, 'figure')
             self.assertEqual(Path(tc.config_path(cfg)).parent.name, cfg.run_id)
             self.assertEqual(tc.run_stem(cfg), cfg.run_id)
             with tempfile.TemporaryDirectory() as directory:

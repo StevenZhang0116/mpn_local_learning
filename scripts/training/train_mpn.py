@@ -84,7 +84,7 @@ The MP-layer stack depth follows --hidden: one width → one MP layer; several
 widths → one MP layer per width (a deep stack, dmpn only). Every output of one
 invocation shares ONE run ID, <model>_<task>_<YYYYMMDD_HHMMSS>_<hash12>:
 checkpoints/<run-id>/seed<N>/<rule>.pt (plus config.json in the run folder),
-figure/<run-id>.png, figure_data/<run-id>.npz and log/<run-id>.log. The
+figure/<run-id>.png, figure/<run-id>.npz and log/<run-id>.log. The
 timestamp is the ID's creation time (so names sort chronologically) and the hash
 keeps invocations distinct even within the same second. Architecture is also in
 figure titles and plot-data metadata.
@@ -315,9 +315,8 @@ GRAD_CLIP = 10                # one_task.py: gradient_clip = 10
 LOG_EVERY = 100               # record/print accuracy every this many steps
 # Output dirs anchored to the project root so they land at <root>/figure etc.
 # regardless of the working directory the script is run from.
-FIG_DIR = str(_bootstrap.ROOT / "figure")        # saved figures
+FIG_DIR = str(_bootstrap.ROOT / "figure")        # saved figures and their plot data (.npz)
 CKPT_DIR = str(_bootstrap.ROOT / "checkpoints")  # saved trained networks
-DATA_DIR = str(_bootstrap.ROOT / "figure_data")  # saved plot data (.npz)
 SAVE_NETS = True              # save each trained network (per rule, per seed)
 
 DEVICE = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
@@ -559,7 +558,7 @@ def _arch_desc():
 
 def new_run_id(net_type, ruleset, now=None):
     """The run ID every output of an invocation shares — checkpoints/<id>/,
-    figure/<id>.png, figure_data/<id>.npz, log/<id>.log (see train_common.run_stem
+    figure/<id>.png, figure/<id>.npz, log/<id>.log (see train_common.run_stem
     and run_logging.rename_active_log): <model>_<task>_<YYYYMMDD_HHMMSS>_<hash12>.
     The timestamp (creation time of the ID) makes listings sort chronologically;
     the random hash keeps simultaneous or repeated invocations distinct."""
@@ -611,7 +610,7 @@ def _cfg():
         head_lr_mult=HEAD_LR_MULT, lr_schedule=LR_SCHEDULE,
         lr_patience=LR_PATIENCE, lr_factor=LR_FACTOR,
         log_every=LOG_EVERY, log_grad_align=LOG_GRAD_ALIGN, device=DEVICE, dtype=DTYPE,
-        fig_dir=FIG_DIR, ckpt_dir=CKPT_DIR, data_dir=DATA_DIR, save_nets=SAVE_NETS,
+        fig_dir=FIG_DIR, ckpt_dir=CKPT_DIR, save_nets=SAVE_NETS,
         arch_tag=_arch_tag(), arch_desc=_arch_desc(),
         build_params=build_params,
         net_factory=lambda np_, verbose: net_cls(np_, verbose=verbose),

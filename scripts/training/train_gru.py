@@ -57,9 +57,8 @@ BATCH = 128                   # one_task.py: n_batches = batch_size = 128
 LR = 1e-3                     # one_task.py: lr = 1e-3
 GRAD_CLIP = 10                # one_task.py: gradient_clip = 10
 LOG_EVERY = 100               # record/print accuracy every this many steps
-FIG_DIR = str(_bootstrap.ROOT / "figure")        # saved figures (anchored to root)
+FIG_DIR = str(_bootstrap.ROOT / "figure")        # saved figures and their plot data (.npz)
 CKPT_DIR = str(_bootstrap.ROOT / "checkpoints")  # saved trained networks
-DATA_DIR = str(_bootstrap.ROOT / "figure_data")  # saved plot data (.npz)
 SAVE_NETS = False             # RNN comparison: figures only, no checkpoints by default
 
 DEVICE = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
@@ -131,7 +130,7 @@ def _cfg():
         signal_mode=_FEEDBACK_TO_SIGNAL.get(FEEDBACK_MODE, FEEDBACK_MODE),
         batch=BATCH, n_datasets=N_DATASETS, lr=LR, grad_clip=GRAD_CLIP,
         log_every=LOG_EVERY, device=DEVICE, dtype=DTYPE,
-        fig_dir=FIG_DIR, ckpt_dir=CKPT_DIR, data_dir=DATA_DIR, save_nets=SAVE_NETS,
+        fig_dir=FIG_DIR, ckpt_dir=CKPT_DIR, save_nets=SAVE_NETS,
         build_params=build_params,
         net_factory=lambda np_, verbose: gru.GRU(np_, verbose=verbose),
         # GRU has its own no-grad forward for held-out evaluation.

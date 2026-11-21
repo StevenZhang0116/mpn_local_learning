@@ -159,7 +159,7 @@ class TestActivation(unittest.TestCase):
     def test_short_run_saves_and_restores_the_activation(self):
         rules = ['bptt', 'local_direct', 'local_diag_rflo', 'local_exact_rowlocal']
         with tempfile.TemporaryDirectory() as directory, patch.multiple(
-                train_mpn, CKPT_DIR=directory, FIG_DIR=directory, DATA_DIR=directory,
+                train_mpn, CKPT_DIR=directory, FIG_DIR=directory,
                 SAVE_NETS=True, N_HIDDEN=[6, 5], N_DATASETS=6, BATCH=4, N_RUNS=1,
                 RULESET='twohop_K4_d2', DEVICE=torch.device('cpu'), LOG_GRAD_ALIGN=True,
                 MP_RESIDUAL=False, ETA=[0.3], LAM=0.99, CROSS_LAYER_STEPS=1,

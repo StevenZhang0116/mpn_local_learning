@@ -206,9 +206,9 @@ rule/seed, versus 640,000 at batch 128 (sampling is with replacement).
 
 ## Outputs and run IDs
 
-Each run writes a two-panel (train / test accuracy) figure to `figure/`, the arrays
-behind it to `figure_data/`, (MPN) trained nets to `checkpoints/`, and the console
-output to `log/`. All four share one run ID, `<model>_<task>_<YYYYMMDD_HHMMSS>_<hash>`
+Each run writes a two-panel (train / test accuracy) figure to `figure/` with the
+arrays behind it beside it (`.npz`), (MPN) trained nets to `checkpoints/`, and the
+console output to `log/`. All four share one run ID, `<model>_<task>_<YYYYMMDD_HHMMSS>_<hash>`
 (the timestamp is when the ID was created, so listings sort chronologically; the
 12-hex-digit hash keeps invocations distinct even within the same second), for example:
 
@@ -222,7 +222,7 @@ checkpoints/dmpn_contextdelaydm1_20261005_135103_a1b2c3d4e5f6/
   seed289/
     ...
 figure/dmpn_contextdelaydm1_20261005_135103_a1b2c3d4e5f6.png
-figure_data/dmpn_contextdelaydm1_20261005_135103_a1b2c3d4e5f6.npz
+figure/dmpn_contextdelaydm1_20261005_135103_a1b2c3d4e5f6.npz
 log/dmpn_contextdelaydm1_20261005_135103_a1b2c3d4e5f6.log
 ```
 
@@ -242,7 +242,7 @@ counts as using DFA when its feedback is `direct_fa`. Older files lack these fla
 absence does not mean false and cannot establish whether the CLI preset was used.
 When checkpoint saving is disabled, the config JSON goes beside the figure.
 RNN output naming is unchanged. Reload a saved figure without retraining via
-`replot_from_npz("figure_data/<run-id>.npz")`; path helpers such as `data_path()`
+`replot_from_npz("figure/<run-id>.npz")`; path helpers such as `data_path()`
 refer to the current process's experiment. Explore results with the analysis
 scripts in `notebooks/` (see [analysis_scripts.md](analysis_scripts.md)).
 
@@ -261,7 +261,7 @@ output remains visible in the terminal. No extra flag is needed; importing
 ## Cleaning outputs
 
 `clean.py` (project root) deletes STALE OUTPUTS only: the contents of
-`checkpoints/`, `figure/`, `figure_data/`, `log/` and the
+`checkpoints/`, `figure/`, `log/` and the
 `notebooks/compare_mpn_rnn_performance/`, `notebooks/diagnose_gradients/`,
 `notebooks/rflo_trace_gain/`, `notebooks/verify_rflo_scaling/`,
 `notebooks/visualize_trained_networks/` output folders.

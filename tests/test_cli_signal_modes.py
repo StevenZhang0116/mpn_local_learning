@@ -344,7 +344,7 @@ class TestEffectiveConfigLine(unittest.TestCase):
                          'algorithm=hybrid, mp_update=BPTT, input_update=three_factor, '
                          'input_signal=global, input_feedback=direct_fa, heads=unused')
         with tempfile.TemporaryDirectory() as directory:
-            cfg_h.ckpt_dir = cfg_h.fig_dir = cfg_h.data_dir = directory
+            cfg_h.ckpt_dir = cfg_h.fig_dir = directory
             log = io.StringIO()
             with contextlib.redirect_stdout(log):
                 train_common.run_seed(cfg_h, 13, [])

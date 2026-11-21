@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 # coding: utf-8
 """Thin wrapper: the output cleaner now lives at <root>/clean.py (covers
-checkpoints/, figure/, figure_data/, log/ and the notebooks/* analysis output
+checkpoints/, figure/, log/ and the notebooks/* analysis output
 folders; dry run by default, --run to delete). This forwards to it so the old
 path keeps working; see `python clean.py --help` at the project root."""
 import sys

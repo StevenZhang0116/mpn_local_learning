@@ -544,7 +544,7 @@ class TestLocalReadoutRunner(unittest.TestCase):
             return real_clip(params, *a, **k)
 
         with tempfile.TemporaryDirectory() as directory:
-            cfg.ckpt_dir = cfg.fig_dir = cfg.data_dir = directory
+            cfg.ckpt_dir = cfg.fig_dir = directory
             log = io.StringIO()
             with patch.object(torch.nn.utils, 'clip_grad_norm_', spy), contextlib.redirect_stdout(log):
                 curves, align = train_common.run_seed(cfg, 13, [0, 1])

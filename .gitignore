@@ -8,9 +8,8 @@ __pycache__/
 # Saved trained networks
 checkpoints/
 
-# Saved figures and their underlying plot data
+# Saved figures and their underlying plot data (.npz)
 figure/
-figure_data/
 
 # Saved analysis figures and metrics
 /notebooks/visualize_trained_networks/

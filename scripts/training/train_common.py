@@ -62,9 +62,8 @@ class RunConfig:
     device: torch.device
     dtype: torch.dtype
     # output dirs
-    fig_dir: str
+    fig_dir: str                # figures and the plot data (.npz) behind them
     ckpt_dir: str
-    data_dir: str
     save_nets: bool
     # model-specific hooks
     build_params: Callable      # () -> (task_params, train_params, net_params)
@@ -211,7 +210,8 @@ def fig_path(cfg):
 
 
 def data_path(cfg):
-    return os.path.join(cfg.data_dir, f"{run_stem(cfg)}.npz")
+    """The plot data (.npz) sits beside the figure it produced."""
+    return os.path.join(cfg.fig_dir, f"{run_stem(cfg)}.npz")
 
 
 def config_path(cfg):
