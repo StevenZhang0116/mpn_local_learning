@@ -1,4 +1,6 @@
 """Grouped top-1 routing must isolate each MP row in both the forward and the traces."""
+import contextlib
+import io
 import unittest
 
 import torch
@@ -139,6 +141,27 @@ class TestGroupedTop1(unittest.TestCase):
         for routing in ('group0_top1_abs', 'group2_top2_abs', 'group_top1_abs'):
             with self.assertRaises(ValueError):
                 mpn.mp_input_routing_k(routing)
+
+    def test_cli_rejects_more_groups_than_the_narrowest_layer(self):
+        for routing, groups in [('dense', 1), ('top4_abs', 1), ('group1_top1_abs', 1),
+                                ('group8_top1_abs', 8)]:
+            self.assertEqual(mpn.mp_input_routing_groups(routing), groups)
+        # One unit per group is the limit, and it is accepted.
+        args = train_mpn._parse_args(['--mp-input-routing', 'group32_top1_abs',
+                                      '--hidden', '32', '64'])
+        self.assertEqual(args.mp_input_routing, 'group32_top1_abs')
+        # Beyond it the parser stops with one line, before any network is built.
+        for hidden in (['32', '32'], ['128', '16'], ['16']):
+            err = io.StringIO()
+            with self.assertRaises(SystemExit) as raised, contextlib.redirect_stderr(err):
+                train_mpn._parse_args(['--mp-input-routing', 'group64_top1_abs',
+                                       '--hidden', *hidden])
+            self.assertEqual(raised.exception.code, 2)
+            self.assertIn('needs at least 64 units', err.getvalue())
+            self.assertIn(f'narrowest --hidden width is {min(map(int, hidden))}', err.getvalue())
+        # Without groups the widths are unconstrained (a narrow layer stays dense).
+        for routing in ('dense', 'top64_abs'):
+            train_mpn._parse_args(['--mp-input-routing', routing, '--hidden', '4', '4'])
 
 
 if __name__ == '__main__':

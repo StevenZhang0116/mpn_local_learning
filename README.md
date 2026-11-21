@@ -107,11 +107,17 @@ group, so up to eight features can reach the layer while each row still has
 one active input. This preserves the uncapped diagonal MP weight eligibility
 within each layer. Cross-layer temporal credit follows `--cross-layer-steps`.
 
+Every MP layer uses the same grouping, so with equal layer widths group `g` of one
+layer feeds only group `g` of the next: the MP stack is `G` independent columns,
+each a narrow `top1_abs` network, and features from different groups meet only in
+the input embedding and in the readout.
+
 `group1_top1_abs` reproduces `top1_abs`. For a square layer of width 128,
 `group128_top1_abs` gives 128 independent scalar MP branches. Groups are
 contiguous and fixed across time, with any extra input or output units assigned
 one each to the first groups. Every MP layer needs at least G inputs and G
-outputs. Optional RMS normalization acts within groups. Residual skips carry the
+outputs, so the command line rejects a `G` above the narrowest `--hidden` width.
+Optional RMS normalization acts within groups. Residual skips carry the
 original stream, and the input embedding and output readout keep their original
 connectivity. Weight and trace tensors retain their dense shapes for checkpoint
 and diagnostic compatibility. Cross-group entries do not contribute to MP

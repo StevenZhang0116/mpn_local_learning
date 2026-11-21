@@ -175,7 +175,10 @@ tag gains `-skip0`.
   `_mp_input_norm_backward`, and `_prepare_mp_input` (steps and sequences).
   With `--mp-input-routing top<k>_abs`, selection follows normalization. Skipping
   the first layer's normalization still routes its input. Local backprojection
-  applies the winners' mask before the RMS transpose Jacobian.
+  applies the winners' mask before the RMS transpose Jacobian. With
+  `group<G>_top1_abs` the RMS is taken within each input group instead of over the
+  whole input (`r` then has one value per group, and the mean in the transpose
+  Jacobian runs over the same group), and each group picks its winner afterwards.
 * `mpn.MultiPlasticNet`: `forward`, `network_step`, `bptt_gradients`,
   `_prepass_output_grad`, `_local_sequence_gradients` consume `x_hat`.
 * `mpn.DeepMultiPlasticNet`: `_forward_stack` (returns the consumed inputs),

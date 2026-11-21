@@ -148,10 +148,10 @@ INPUT_MODE = "match"
 # locality: direct for diagonal RFLO, exact for row-local). local_direct always
 # uses direct and bptt always uses autograd. Default 'exact' (2026-11-20; it was
 # 'exact' until 2026-10, then 'direct', then 'match'): both trace-based rules keep
-# the exact bias trace, so under top1_abs routing local_diag_rflo equals
-# local_exact_rowlocal on biases as well as weights. With 'match', diagonal RFLO
-# drops its bias trace (the default of the runs made between 2026-10 and
-# 2026-11-20). The --dfa preset selects direct.
+# the exact bias trace, so under top-1 routing (top1_abs or group<G>_top1_abs)
+# local_diag_rflo equals local_exact_rowlocal on biases as well as weights. With
+# 'match', diagonal RFLO drops its bias trace (the default of the runs made between
+# 2026-10 and 2026-11-20). The --dfa preset selects direct.
 LOCAL_BIAS_MODE = "exact"
 RFLO_TRACE_RHO = None  # optional cap on the MP-weight diagonal trace recurrence gain
 LAM = None  # optional fixed modulation decay; None retains dt / m_time_scale setup
@@ -701,7 +701,8 @@ def parse_arguments(argv=None):
                         "step after any RMS norm (lower index on ties) and zeroes the rest; a "
                         "layer whose input has k or fewer components is left dense. "
                         "group<G>_top1_abs selects one winner per fixed input/output group "
-                        "(e.g. group8_top1_abs). Each MP row connects only to its own group. "
+                        "(e.g. group8_top1_abs). Each MP row connects only to its own group, "
+                        "and G can be at most the narrowest --hidden width. "
                         "Both top-1 modes give exact within-layer diagonal weight eligibility "
                         "with an uncapped trace. Default: %(default)s.")
     g.add_argument("--mp-input-norm", choices=["none", "rms"], default=MP_INPUT_NORM,
@@ -960,6 +961,15 @@ def validate_config(p, args):
         mpn.mp_input_routing_k(args.mp_input_routing)
     except ValueError as exc:
         p.error(f"--mp-input-routing: {exc}")
+    # Every MP layer needs one input and one output per group. With --net dmpn all
+    # of these widths are --hidden widths (the embedding is as wide as the first MP
+    # layer). mpn1's layer reads the raw task input, whose size is only known once
+    # the task is set up, so that side stays with the model's own check.
+    n_groups = mpn.mp_input_routing_groups(args.mp_input_routing)
+    narrowest = min(args.hidden if args.hidden is not None else _hidden_widths())
+    if n_groups > narrowest:
+        p.error(f"--mp-input-routing {args.mp_input_routing} needs at least {n_groups} units "
+                f"in every MP layer (one per group); the narrowest --hidden width is {narrowest}")
     if (args.mp_input_norm != 'none' and not args.mp_input_norm_skip_first
             and args.input_mode in ('diag_mtrace', 'paired')):
         p.error(f"--mp-input-norm {args.mp_input_norm} is not supported with --input-mode "

@@ -13,8 +13,8 @@ That comparison covers only the BASELINE the archive implements. Everything adde
 since the refactor exists only in this file and is checked against independent
 autograd oracles by the other tests instead: local rules on more than one MP layer,
 the feedback and learning-signal modes, the input modes, additive MP layers, residual
-scaling, MP-input normalization and top-k routing, scaled-tanh writes and the RFLO
-trace-gain cap.
+scaling, MP-input normalization, top-k and grouped top-1 routing, scaled-tanh writes
+and the RFLO trace-gain cap.
 
 What is optimized (vs mpn_archive.py), all result-preserving:
   Forward / BPTT
@@ -1259,6 +1259,13 @@ def mp_input_routing_k(routing):
     return _mp_routing_layout(routing)[0]
 
 
+def mp_input_routing_groups(routing):
+    """Number of input/output groups each MP layer is split into: G for
+    'group<G>_top1_abs', 1 for 'dense' and 'top<k>_abs'. Every MP layer needs at
+    least G inputs and G outputs (_MPGroups checks this when a layer is built)."""
+    return _mp_routing_layout(routing)[1]
+
+
 def _top_abs_indices(x, k):
     """Indices (..., k) of the k largest-magnitude components along the feature
     dimension. Among equal magnitudes the lower index wins."""
@@ -1403,7 +1410,9 @@ class MultiPlasticNetBase(BaseNetwork):
         # Jacobian  J^T g = (g - x_hat * <g, x_hat>/d) / r  (see _mp_input_norm_backward).
         # Routing, applied after the norm: 'dense' keeps x_hat whole, 'top<k>_abs'
         # keeps its k largest-magnitude components at each step (_prepare_mp_input).
-        # Grouped top-1 fixes the MP layer connectivity at construction.
+        # 'group<G>_top1_abs' keeps one component per input group and takes the RMS
+        # mean above within each group; it also fixes every MP layer's connectivity
+        # (output group g reads input group g only) at construction.
         self.mp_input_routing = net_params.get('mp_input_routing', 'dense')
         _, self._input_group_count = _mp_routing_layout(self.mp_input_routing)
         self.mp_input_norm = net_params.get('mp_input_norm', 'none') or 'none'
@@ -1461,8 +1470,11 @@ class MultiPlasticNetBase(BaseNetwork):
     def _prepare_mp_input(self, x, layer_idx):
         """Apply RMS then routing along the last axis (step or full sequence).
         'top<k>_abs' keeps the k largest-magnitude components; an input with k or
-        fewer components is left whole. Cache the selected indices for the manual
-        VJP, even on ties and all-zero inputs.
+        fewer components is left whole. 'group<G>_top1_abs' keeps the
+        largest-magnitude component of each of the layer's G input groups, with the
+        RMS taken within the group; an input with G or fewer components is left
+        whole. Cache the selected indices for the manual VJP, even on ties and
+        all-zero inputs.
         """
         k, count = _mp_routing_layout(self.mp_input_routing)
         if count != getattr(self, '_input_group_count', 1):
@@ -1487,8 +1499,11 @@ class MultiPlasticNetBase(BaseNetwork):
     def _mp_input_norm_backward(self, g, x_hat, r, groups=None):
         """Transpose-Jacobian of x_hat = x / r applied to a covector g at x_hat:
             J = (I - x_hat x_hatᵀ / d) / r,   Jᵀ g = (g - x_hat * mean_J(g_J x_hat_J)) / r.
-        g, x_hat: (B, d); r: (B, 1). Returns g unchanged when r is None (norm off),
-        so every caller can pass the (x_hat, r) pair it stored without branching."""
+        g, x_hat: (B, d); r: (B, 1). With `groups` (grouped top-1 routing) the norm
+        acts within each input group: r is (B, d) with one value per group, and the
+        mean above runs over the coordinate's own group, d being that group's size.
+        Returns g unchanged when r is None (norm off), so every caller can pass the
+        (x_hat, r) pair it stored without branching."""
         if r is None:
             return g
         gx = g * x_hat
