@@ -227,6 +227,11 @@ def masked_cross_entropy_loss_and_grad(output, labels, mask):
     return loss, grad_output
 
 
+def _group_sizes(width, groups):
+    q, rem = divmod(width, groups)
+    return [q + (g < rem) for g in range(groups)]
+
+
 class _MPGroups(nn.Module):
     """Fixed contiguous input/output groups. The first remainder groups get one extra unit."""
     def __init__(self, groups, n_input, n_output):
@@ -235,11 +240,8 @@ class _MPGroups(nn.Module):
             raise ValueError(f"{groups} MP groups need at least one input and output per group "
                              f"(layer dimensions {n_input} -> {n_output})")
 
-        def group_sizes(width):
-            q, rem = divmod(width, groups)
-            return torch.tensor([q + (g < rem) for g in range(groups)])
-
-        inputs, outputs = group_sizes(n_input), group_sizes(n_output)
+        inputs = torch.tensor(_group_sizes(n_input, groups))
+        outputs = torch.tensor(_group_sizes(n_output, groups))
         labels = torch.arange(groups)
         pre = labels.repeat_interleave(inputs)
         post = labels.repeat_interleave(outputs)
@@ -266,6 +268,33 @@ class _MPGroups(nn.Module):
         parts = [block.mean(-1, keepdim=True).expand_as(block).flatten(-2)
                  for block in self._blocks(x)]
         return torch.cat(parts, dim=-1)
+
+
+def group_coactivation(x, groups=None, *, with_gradient=False):
+    """Mean normalized off-diagonal energy over samples and groups at one step.
+
+    sum(j != k) x_j² x_k² / max(sum(x²), 1e-8)². The optional analytical
+    derivative has x's shape and includes the same sample and group average.
+    Work and storage are linear in the number of input features.
+    """
+    blocks = groups._blocks(x) if groups is not None else (x.unsqueeze(-2),)
+    count = x.shape[0] * (len(groups.starts) if groups is not None else 1)
+    total = 0.
+    gradients = []
+    for block in blocks:
+        a = block.float() if block.dtype in (torch.float16, torch.bfloat16) else block
+        energy = a.square()
+        summed = energy.sum(-1, keepdim=True)
+        denom = summed.clamp_min(1e-8)
+        p = energy / denom
+        mass = p.sum(-1, keepdim=True)
+        value = mass.square() - p.square().sum(-1, keepdim=True)
+        total = total + value.sum()
+        if with_gradient:
+            # Differentiate the denominator only above the energy floor.
+            factor = mass - p - value * (summed >= 1e-8)
+            gradients.append(((4. / count) * a * factor / denom).flatten(-2).to(x.dtype))
+    return total / count, torch.cat(gradients, -1) if with_gradient else None
 
 
 class MultiPlasticLayer(BaseNetworkFunctions):
@@ -336,7 +365,10 @@ class MultiPlasticLayer(BaseNetworkFunctions):
         )
 
         W_tensor = self.connected(W_tensor)
-        if weight_init_gain != 1.0:
+        if isinstance(weight_init_gain, list):  # uneven group-dense input fan-ins
+            rows = torch.tensor(_group_sizes(self.n_output, input_groups))
+            W_tensor.mul_(W_tensor.new_tensor(weight_init_gain).repeat_interleave(rows)[:, None])
+        elif weight_init_gain != 1.0:
             W_tensor.mul_(weight_init_gain)
         if W_freeze:
             print("MPN Layer W Frozen")
@@ -1240,7 +1272,7 @@ class MultiPlasticLayer(BaseNetworkFunctions):
         return pre_act, db
 
 _TOP_K_ROUTING = re.compile(r"top([1-9]\d*)_abs")
-_GROUP_TOP1_ROUTING = re.compile(r"group([1-9]\d*)_top1_abs")
+_GROUP_ROUTING = re.compile(r"group([1-9]\d*)_(top1_abs|dense)")
 
 
 def _mp_routing_layout(routing):
@@ -1251,25 +1283,32 @@ def _mp_routing_layout(routing):
         top = _TOP_K_ROUTING.fullmatch(routing)
         if top:
             return int(top.group(1)), 1
-        grouped = _GROUP_TOP1_ROUTING.fullmatch(routing)
+        grouped = _GROUP_ROUTING.fullmatch(routing)
         if grouped:
-            return 1, int(grouped.group(1))
-    raise ValueError("mp_input_routing must be dense, top<k>_abs or group<G>_top1_abs "
+            return (1 if grouped.group(2) == 'top1_abs' else None), int(grouped.group(1))
+    raise ValueError("mp_input_routing must be dense, top<k>_abs, group<G>_dense or group<G>_top1_abs "
                      f"with positive k or G, got {routing!r}")
 
 
 def mp_input_routing_k(routing):
-    """Maximum number of active inputs per postsynaptic row (None for dense)."""
+    """Winner limit per row (None for dense or dense-within-group routing)."""
     return _mp_routing_layout(routing)[0]
 
 
 def mp_weight_init_gain(n_input, routing, mode):
-    """Multiplier on a freshly initialized MP weight matrix, before training."""
+    """Initial MP gain, scalar or per group for unequal dense-within-group widths."""
     if mode == 'legacy':
         return 1.0
     if mode != 'active_fanin':
         raise ValueError(f"unknown mp_weight_init_scale {mode!r}")
-    k = mp_input_routing_k(routing)
+    k, groups = _mp_routing_layout(routing)
+    if k is None and groups > 1:
+        if groups > n_input:
+            raise ValueError(f"{groups} MP groups need at least one input and output per group")
+        sizes = _group_sizes(n_input, groups)
+        if sizes[0] != sizes[-1]:
+            return [math.sqrt(n_input / size) for size in sizes]
+        k = sizes[0]
     return 1.0 if k is None else math.sqrt(n_input / min(k, n_input))
 
 
@@ -1311,6 +1350,7 @@ class MultiPlasticNetBase(BaseNetwork):
 
     # Whole-module checkpoints saved before routing was added use dense inputs.
     mp_input_routing = 'dense'
+    mp_coactivation_beta = 0.
 
     @property
     def resolved_local_bias_modes(self):
@@ -1429,6 +1469,9 @@ class MultiPlasticNetBase(BaseNetwork):
         # (output group g reads input group g only) at construction.
         self.mp_input_routing = net_params.get('mp_input_routing', 'dense')
         self.mp_weight_init_scale = net_params.get('mp_weight_init_scale', 'legacy')
+        self.mp_coactivation_beta = float(net_params.get('mp_coactivation_beta', 0.))
+        if not math.isfinite(self.mp_coactivation_beta) or self.mp_coactivation_beta < 0:
+            raise ValueError("mp_coactivation_beta must be finite and nonnegative")
         _, self._input_group_count = _mp_routing_layout(self.mp_input_routing)
         self.mp_input_norm = net_params.get('mp_input_norm', 'none') or 'none'
         if self.mp_input_norm not in ('none', 'rms'):
@@ -2389,7 +2432,8 @@ class DeepMultiPlasticNet(MultiPlasticNetBase):
         
         return output, mpl_activities, db, block_activities, mp_inputs
 
-    def network_step(self, current_input, run_mode='minimal', verbose=False, seq_idx=None):
+    def network_step(self, current_input, run_mode='minimal', verbose=False, seq_idx=None,
+                     return_mp_inputs=False):
         """
         Performs a single batch pass forward for the network. This mostly consists of a forward pass and
         the associated updates to internal states (i.e. the modulations)
@@ -2424,7 +2468,22 @@ class DeepMultiPlasticNet(MultiPlasticNetBase):
             post = block_activities[mpl_idx]
             _ = mp_layer.update_M_matrix(pre, post)
 
+        if return_mp_inputs:
+            return output, mpl_activities, db, mp_inputs
         return output, mpl_activities, db
+
+    def _input_coactivation(self, xs, first, contexts=None, signal_scale=0.):
+        """Average over MP inputs with a producer; optionally return local dR/dh."""
+        count = len(xs) - first
+        signals = [None] * len(xs)
+        total = 0.
+        for n in range(first, len(xs)):
+            value, dx = group_coactivation(xs[n], self.mp_layers[n].input_groups,
+                                           with_gradient=contexts is not None)
+            total = total + value
+            if contexts is not None:
+                signals[n] = self._mp_input_backward(dx, contexts[n][1]) * (signal_scale / count)
+        return total / count, signals
 
     # ─── Learning rules for the single-MP-layer deep net (+ optional input embed) ──
     # Mirrors MultiPlasticNet's rule suite for the architecture
@@ -2873,8 +2932,16 @@ class DeepMultiPlasticNet(MultiPlasticNetBase):
         inputs = self._standardize_input(inputs)   # fixed norm (identity unless on)
         self.reset_state(B=B)
         outs = []
+        first = int(not self._has_trainable_embed())
+        regularize = self.mp_coactivation_beta > 0 and first < len(self.mp_layers)
+        coactivation = 0.
         for t in range(T):
-            out, _, _ = self.network_step(inputs[:, t, :], seq_idx=t)
+            if regularize:
+                out, _, _, xs = self.network_step(inputs[:, t, :], seq_idx=t, return_mp_inputs=True)
+                value, _ = self._input_coactivation(xs, first)
+                coactivation = coactivation + value / T
+            else:
+                out, _, _ = self.network_step(inputs[:, t, :], seq_idx=t)
             outs.append(out)
         outputs = torch.stack(outs, dim=1)
 
@@ -2889,7 +2956,8 @@ class DeepMultiPlasticNet(MultiPlasticNetBase):
         if _cuda:
             torch.cuda.synchronize()
         _t1 = time.perf_counter()
-        grads = torch.autograd.grad(loss, list(params.values()))
+        objective = loss + self.mp_coactivation_beta * coactivation if regularize else loss
+        grads = torch.autograd.grad(objective, list(params.values()))
         if _cuda:
             torch.cuda.synchronize()
         _t2 = time.perf_counter()
@@ -2897,7 +2965,9 @@ class DeepMultiPlasticNet(MultiPlasticNetBase):
         self._bptt_bwd_s = _t2 - _t1
         # autograd.grad returns fresh tensors we own; detach is enough (no clone).
         result = {k: g.detach() for k, g in zip(params, grads)}
-        result['loss'] = loss.detach()
+        result['loss'] = objective.detach()
+        if regularize:
+            result.update(task_loss=loss.detach(), coactivation=coactivation.detach())
         result['outputs'] = outputs.detach() if return_outputs else None
         return result
 
@@ -3031,6 +3101,9 @@ class DeepMultiPlasticNet(MultiPlasticNetBase):
         # need_b_in then decide which key to emit, matching _trainable_params exactly.
         need_W_in, need_b_in = self._embed_grad_flags()
         embed = need_W_in or need_b_in
+        first = int(not embed)
+        regularize = self.mp_coactivation_beta > 0 and first < L
+        coactivation = 0.
         input_mtrace = embed and input_mode == 'diag_mtrace'
         if input_mtrace:
             if self.feedback_mode != 'exact_spatial':
@@ -3163,6 +3236,18 @@ class DeepMultiPlasticNet(MultiPlasticNetBase):
             ell_h = self._same_time_boundary_signals(grad_output, phi_p,
                                                       need_input_signal=embed and not input_mtrace,
                                                       head_errors=head_errors, norm=norm)
+            # Each activity cost trains only the module that produced this stream.
+            # Keep the task signals separate for input traces and cross-layer credit.
+            producer_ell = ell_h
+            if regularize:
+                value, activity_signal = self._input_coactivation(
+                    x_in, first, norm, signal_scale=self.mp_coactivation_beta / T)
+                coactivation = coactivation + value / T
+                producer_ell = list(ell_h)
+                for n in range(max(first, 1), L):
+                    producer_ell[n] = ell_h[n] + activity_signal[n]
+                if embed and not input_mtrace:
+                    producer_ell[0] = ell_h[0] + activity_signal[0]
 
             # 4. Input gradients consume M_{t-1}; the new trace is finalized only
             #    after the first MP layer's write. The ordinary branch is unchanged.
@@ -3176,8 +3261,11 @@ class DeepMultiPlasticNet(MultiPlasticNetBase):
                     phi_p[0], ell_h[1], *eta_lam[0],
                     winners=norm[0][1].winners if norm[0][1] is not None else None)
                 grad_input += grad_t
+                if regularize:
+                    embed_delta = activity_signal[0] * self.act_fn_p(embed_pre)
+                    grad_input += embed_delta.T @ features
             elif embed:
-                ga_seq[t] = ell_h[0] * self.act_fn_p(embed_pre)
+                ga_seq[t] = producer_ell[0] * self.act_fn_p(embed_pre)
                 if need_W_in:
                     u_seq[t] = u_t
 
@@ -3188,7 +3276,7 @@ class DeepMultiPlasticNet(MultiPlasticNetBase):
                 for n, mp in enumerate(layers):
                     eta_n, lam_n = eta_lam[n]
                     grad_W_t, grad_b_t = step_fns[n](
-                        x_in[n], phi_p[n], self._branch_scales[n] * ell_h[n + 1],
+                        x_in[n], phi_p[n], self._branch_scales[n] * producer_ell[n + 1],
                         eta_n, lam_n, um)
                     grad_W[n] += grad_W_t
                     grad_b[n] += grad_b_t
@@ -3204,7 +3292,7 @@ class DeepMultiPlasticNet(MultiPlasticNetBase):
                                          else mp.W + mp.M) for mp in layers]
                 for n, mp in enumerate(layers):
                     E_n, R_n = compute_elig[n](x_in[n], phi_p[n])
-                    branch_signal = self._branch_scales[n] * ell_h[n + 1]
+                    branch_signal = self._branch_scales[n] * producer_ell[n + 1]
                     grad_W[n] += torch.einsum('Bi,BiI->iI', branch_signal, E_n)
                     grad_b[n] += torch.einsum('Bi,Bi->i', branch_signal, R_n)
                     cur_E[n] = E_n
@@ -3289,6 +3377,9 @@ class DeepMultiPlasticNet(MultiPlasticNetBase):
             for k in self._aux_params():
                 result[k] = all_grads[k]
         result['loss'] = loss.detach()
+        if regularize:
+            result.update(task_loss=loss.detach(), coactivation=coactivation.detach())
+            result['loss'] = result['task_loss'] + self.mp_coactivation_beta * result['coactivation']
         result['outputs'] = outputs.detach() if return_outputs and outputs is not None else None
         if n_heads:
             # Per-head task losses (same objective as the main readout, on that
