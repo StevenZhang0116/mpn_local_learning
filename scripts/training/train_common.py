@@ -34,6 +34,7 @@ import matplotlib.pyplot as plt
 
 import tasks  # Task adapters (data/metric seam); make_task(ruleset) picks one
 from mpn import masked_mse_loss_and_output_grad, resolve_input_mode, resolve_local_bias_mode
+from mpn import mp_weight_init_gain
 
 
 @dataclass
@@ -158,6 +159,7 @@ class RunConfig:
     # metadata and shown in the tag / log / title only when it is not tanh.
     activation: str = "tanh"
     mp_input_routing: str = "dense"
+    mp_weight_init_scale: str = "legacy"
 
 
 # ─── Path helpers (read the passed cfg, i.e. the caller's live globals) ───────
@@ -173,6 +175,8 @@ def param_tag(cfg):
         tag += f"_act-{cfg.activation}"
     if getattr(cfg, "mp_input_routing", "dense") != "dense":
         tag += f"_routing-{cfg.mp_input_routing}"
+    if getattr(cfg, "mp_weight_init_scale", "legacy") != "legacy":
+        tag += f"_winit-{cfg.mp_weight_init_scale}"
     if getattr(cfg, "mp_input_norm", "none") != "none":
         tag += f"_mpnorm-{cfg.mp_input_norm}"
         if getattr(cfg, "mp_input_norm_skip_first", False):
@@ -488,7 +492,8 @@ def run_seed(cfg, seed, record_steps):
     """Train all cfg.rules_to_run in lockstep for one seed: identical init
     (deepcopy of one base net), identical per-step data, identical held-out
     validation set. Returns (curves, align_curves):
-      curves[rule][split]        -> list over record_steps (train/valid metric)
+      curves[rule][split]        -> list over record_steps (train/valid metric and
+                                    valid_<kind> accuracies for tasks with query types)
       align_curves[rule][key]    -> list over record_steps of the cosine similarity
                                     between this (non-bptt) rule's gradient and the
                                     exact BPTT gradient for weight `key` ({} if the
@@ -559,6 +564,7 @@ def run_seed(cfg, seed, record_steps):
         task_params, train_params, cfg.device, cfg.dtype)
 
     curves = {r: {"train": [], "valid": []} for r in cfg.rules_to_run}
+    query_accuracy = getattr(task, "query_accuracy", None)
     record_set = set(record_steps)
 
     # Gradient-alignment diagnostic: per-weight-matrix cosine of each LOCAL rule's
@@ -612,6 +618,7 @@ def run_seed(cfg, seed, record_steps):
         step_align = {}  # per-rule {key: cosine vs BPTT} at record steps (local rules)
         step_aux = {}    # per-rule [(head loss, head train acc)] at record steps (local heads)
         step_rates = {}  # effective post-scheduler rates (for the NEXT update)
+        step_query_acc = {}
         for rule in cfg.rules_to_run:
             net = nets[rule]
             trainable, opt, sch = optims[rule]
@@ -682,6 +689,10 @@ def run_seed(cfg, seed, record_steps):
                                          inputs, isvalid=False)
                 valid_acc = try_accuracy(task, net, v_out, v_labels, v_mask, v_inputs,
                                          isvalid=True)
+                if query_accuracy is not None:
+                    step_query_acc[rule] = query_accuracy(v_out, v_labels, v_inputs)
+                    for kind, acc in step_query_acc[rule].items():
+                        curves[rule].setdefault(f"valid_{kind}", []).append(acc)
                 train_loss, valid_loss = float(grads["loss"]), float(v_loss)
                 # curves hold the PLOTTED metric (accuracy or loss); the console
                 # log below always shows both. lr is the current (post-scheduler) lr.
@@ -738,6 +749,9 @@ def run_seed(cfg, seed, record_steps):
                       f"{tr_acc:>7.3f} {va_acc:>7.3f}   "
                       f"{tr_loss:>9.3e} {va_loss:>9.3e}   {lr:>7.1e}   "
                       f"{fwd_ms:>7.1f} {bwd_ms:>7.1f} {opt_ms:>7.1f}{align_cols}")
+                if r in step_query_acc:
+                    by_query = "  ".join(f"{k}={v:.3f}" for k, v in step_query_acc[r].items())
+                    print(f"    {' ' * 6}  {'':<{label_w}}   validation  {by_query}")
                 rates_txt = "  ".join(f"{name}={rate:.2e}" for name, rate in step_rates[r].items())
                 print(f"    {' ' * 6}  {'':<{label_w}}   lr(next)  {rates_txt}")
                 # Local readout heads: one indented sub-line per rule that has them
@@ -905,6 +919,7 @@ def save_plot_data(cfg, record_steps, runs, agg, path=None,
         "feedback_mode": cfg.feedback_mode, "input_normalize": cfg.input_normalize,
         "activation": getattr(cfg, "activation", "tanh"),
         "mp_input_routing": getattr(cfg, "mp_input_routing", "dense"),
+        "mp_weight_init_scale": getattr(cfg, "mp_weight_init_scale", "legacy"),
         "mp_input_norm": getattr(cfg, "mp_input_norm", "none"),
         "mp_input_norm_skip_first": getattr(cfg, "mp_input_norm_skip_first", False),
         "mp_input_norm_eps": getattr(cfg, "mp_input_norm_eps", 1e-5),
@@ -922,7 +937,7 @@ def save_plot_data(cfg, record_steps, runs, agg, path=None,
         "metric": cfg.metric, "acc_label": cfg.acc_label,
     }
     for r in cfg.rules_to_run:
-        for split in ("train", "valid"):
+        for split in runs[r]:
             out[f"runs__{r}__{split}"] = np.asarray(runs[r][split], dtype=float)
             out[f"mean__{r}__{split}"] = np.asarray(agg[r][split]["mean"], dtype=float)
             out[f"std__{r}__{split}"] = np.asarray(agg[r][split]["std"], dtype=float)
@@ -1030,6 +1045,16 @@ def save_config(cfg, path=None):
             "task_params": _json_safe(task_params),
             "train_params": _json_safe(train_params),
         }
+        if net_params.get("net_type") in ("mpn1", "dmpn"):
+            mode = net_params.get("mp_weight_init_scale", "legacy")
+            routing = net_params.get("mp_input_routing", "dense")
+            # The first MP layer consumes the embedding output when one is present.
+            widths = (list(net_params["n_neurons"][:-2]) if "n_neurons" in net_params
+                      else [net_params["n_input"]])
+            if net_params["net_type"] == "dmpn" and net_params.get("input_layer_add", False):
+                widths[0] = net_params.get("linear_embed", 128)
+            record["mp_weight_init_scale"] = mode
+            record["mp_weight_init_gains"] = [mp_weight_init_gain(w, routing, mode) for w in widths]
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "w") as fh:
             json.dump(record, fh, indent=2)
@@ -1104,15 +1129,15 @@ def run_experiment(cfg):
     # runs[rule][split] -> list (over seeds) of accuracy curves.
     # align_runs[rule][key] -> list (over seeds) of per-record-step cosine curves
     # (gradient alignment vs BPTT); empty for bptt and when the diagnostic is off.
-    runs = {r: {"train": [], "valid": []} for r in cfg.rules_to_run}
+    runs = {r: {} for r in cfg.rules_to_run}
     align_runs = {}
     seeds = [cfg.seed + k for k in range(cfg.n_runs)]
     for run_idx, seed in enumerate(seeds):
         print(f"── Run {run_idx + 1}/{cfg.n_runs}  (seed {seed}) ──")
         curves, align_curves = run_seed(cfg, seed, record_steps)
         for r in cfg.rules_to_run:
-            runs[r]["train"].append(curves[r]["train"])
-            runs[r]["valid"].append(curves[r]["valid"])
+            for split, series in curves[r].items():
+                runs[r].setdefault(split, []).append(series)
         for r, per_key in align_curves.items():
             ar = align_runs.setdefault(r, {})
             for k, series in per_key.items():
@@ -1122,7 +1147,7 @@ def run_experiment(cfg):
     agg = {}
     for r in cfg.rules_to_run:
         agg[r] = {}
-        for split in ("train", "valid"):
+        for split in runs[r]:
             arr = np.asarray(runs[r][split], dtype=float)   # (n_runs, n_points)
             agg[r][split] = {"mean": np.nanmean(arr, axis=0),
                              "std": np.nanstd(arr, axis=0)}

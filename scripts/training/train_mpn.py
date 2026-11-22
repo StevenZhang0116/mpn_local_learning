@@ -217,6 +217,7 @@ ACTIVATION = "tanh"
 # group<G>_top1_abs retains that property within each fixed input/output group.
 # Global k > 1 does not have that property. --mp-input-routing on CLI.
 MP_INPUT_ROUTING = "dense"
+MP_WEIGHT_INIT_SCALE = "legacy"
 # Identity skip around each MP block: h_{n+1} = h_n + RESIDUAL_SCALE * act(z_n)
 # (dmpn only). A same-time, parameter-free, memoryless op — it stays fully local (the
 # local rules gain the residual's identity Jacobian term in the inter-layer signal;
@@ -436,6 +437,7 @@ def build_params():
         "feedback_mode": FEEDBACK_MODE,
         "input_normalize": INPUT_NORMALIZE,  # fixed per-feature input standardization
         "mp_input_routing": MP_INPUT_ROUTING,
+        "mp_weight_init_scale": MP_WEIGHT_INIT_SCALE,
         "mp_input_norm": MP_INPUT_NORM,      # per-step RMS norm of each MP layer's input
         "mp_input_norm_eps": MP_INPUT_NORM_EPS,
         "mp_input_norm_skip_first": MP_INPUT_NORM_SKIP_FIRST,  # layer 0 raw, layers 1.. normalized
@@ -598,6 +600,7 @@ def _cfg():
         input_normalize=INPUT_NORMALIZE, input_norm_sample=INPUT_NORM_SAMPLE,
         activation=ACTIVATION,
         mp_input_routing=MP_INPUT_ROUTING,
+        mp_weight_init_scale=MP_WEIGHT_INIT_SCALE,
         mp_input_norm=MP_INPUT_NORM, mp_input_norm_eps=MP_INPUT_NORM_EPS,
         mp_input_norm_skip_first=MP_INPUT_NORM_SKIP_FIRST,
         mp_residual=_mp_residual(), residual_scale=RESIDUAL_SCALE,
@@ -694,6 +697,10 @@ def parse_arguments(argv=None):
                    help="activation of the input embedding and of every MP layer (the readout "
                         "is linear). Every rule uses the same one: BPTT by autograd, the local "
                         "rules through its derivative. Default: %(default)s.")
+    g.add_argument("--mp-weight-init-scale", choices=["legacy", "active_fanin"],
+                   default=MP_WEIGHT_INIT_SCALE,
+                   help="Scale new MP weights by sqrt(input width / active inputs per row) "
+                        "with active_fanin. The default legacy uses the original initialization.")
     g.add_argument("--mp-input-routing", default=MP_INPUT_ROUTING, metavar="{dense,top<k>_abs,group<G>_top1_abs}",
                    help="presynaptic routing in every MP layer. top<k>_abs (top1_abs, top4_abs, "
                         "...) keeps the k signed largest-magnitude components per sample and time "
@@ -1046,6 +1053,7 @@ def main():
     global LR, HEAD_LR_MULT, LR_SCHEDULE, LR_PATIENCE, LR_FACTOR
     global RESIDUAL_SCALE
     global ACTIVATION, MP_INPUT_ROUTING, MP_INPUT_NORM, MP_INPUT_NORM_EPS, MP_INPUT_NORM_SKIP_FIRST
+    global MP_WEIGHT_INIT_SCALE
     args = _parse_args()
     DFA_PRESET = args.dfa
     NET_TYPE = args.net
@@ -1080,6 +1088,7 @@ def main():
     INPUT_NORMALIZE = args.input_normalize
     ACTIVATION = args.activation
     MP_INPUT_ROUTING = args.mp_input_routing
+    MP_WEIGHT_INIT_SCALE = args.mp_weight_init_scale
     MP_INPUT_NORM = args.mp_input_norm
     MP_INPUT_NORM_EPS = args.mp_input_norm_eps
     MP_INPUT_NORM_SKIP_FIRST = args.mp_input_norm_skip_first

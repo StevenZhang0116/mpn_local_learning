@@ -278,7 +278,8 @@ class MultiPlasticLayer(BaseNetworkFunctions):
     and "update_M_matrix" functions. The latter needs to be called after every
     forward pass where the modulations should be updated.
     """
-    def __init__(self, ml_params, output_matrix, verbose=True, input_groups=1):
+    def __init__(self, ml_params, output_matrix, verbose=True, input_groups=1,
+                 weight_init_gain=1.0):
         super().__init__()
 
         init_string=''
@@ -335,6 +336,8 @@ class MultiPlasticLayer(BaseNetworkFunctions):
         )
 
         W_tensor = self.connected(W_tensor)
+        if weight_init_gain != 1.0:
+            W_tensor.mul_(weight_init_gain)
         if W_freeze:
             print("MPN Layer W Frozen")
             self.register_buffer('W', W_tensor)
@@ -1259,6 +1262,16 @@ def mp_input_routing_k(routing):
     return _mp_routing_layout(routing)[0]
 
 
+def mp_weight_init_gain(n_input, routing, mode):
+    """Multiplier on a freshly initialized MP weight matrix, before training."""
+    if mode == 'legacy':
+        return 1.0
+    if mode != 'active_fanin':
+        raise ValueError(f"unknown mp_weight_init_scale {mode!r}")
+    k = mp_input_routing_k(routing)
+    return 1.0 if k is None else math.sqrt(n_input / min(k, n_input))
+
+
 def mp_input_routing_groups(routing):
     """Number of input/output groups each MP layer is split into: G for
     'group<G>_top1_abs', 1 for 'dense' and 'top<k>_abs'. Every MP layer needs at
@@ -1414,6 +1427,7 @@ class MultiPlasticNetBase(BaseNetwork):
         # mean above within each group; it also fixes every MP layer's connectivity
         # (output group g reads input group g only) at construction.
         self.mp_input_routing = net_params.get('mp_input_routing', 'dense')
+        self.mp_weight_init_scale = net_params.get('mp_weight_init_scale', 'legacy')
         _, self._input_group_count = _mp_routing_layout(self.mp_input_routing)
         self.mp_input_norm = net_params.get('mp_input_norm', 'none') or 'none'
         if self.mp_input_norm not in ('none', 'rms'):
@@ -1437,6 +1451,12 @@ class MultiPlasticNetBase(BaseNetwork):
 
         if verbose: # Full summary of readout parameters (MP layer prints out internally)
             print(init_string)
+
+    def _build_mp_layer(self, ml_params, verbose):
+        gain = mp_weight_init_gain(ml_params['n_input'], self.mp_input_routing,
+                                   self.mp_weight_init_scale)
+        return MultiPlasticLayer(ml_params, self.output_matrix, verbose=verbose,
+                                 input_groups=self._input_group_count, weight_init_gain=gain)
 
     def reset_state(self, B=1):
         """ Resets states of all internal layer M matrices """
@@ -1646,8 +1666,7 @@ class MultiPlasticNet(MultiPlasticNetBase):
         net_params['ml_params']['n_input'] = self.n_input
         net_params['ml_params']['n_output'] = self.n_hidden
         net_params['ml_params']['dt'] = self.dt
-        self.mp_layer = MultiPlasticLayer(net_params['ml_params'], output_matrix=self.output_matrix,
-                                          verbose=verbose, input_groups=self._input_group_count)
+        self.mp_layer = self._build_mp_layer(net_params['ml_params'], verbose)
         self.params.extend(self.mp_layer.params)
 
         self.mp_layers = [self.mp_layer,] # List of all mp_layers in this network
@@ -2179,8 +2198,7 @@ class DeepMultiPlasticNet(MultiPlasticNetBase):
             setattr(
                 self,
                 f'mp_layer{mpl_idx}',
-                MultiPlasticLayer(cfg[ml_key], output_matrix=self.output_matrix, verbose=verbose,
-                                 input_groups=self._input_group_count)
+                self._build_mp_layer(cfg[ml_key], verbose)
             )
 
             self.mp_layers.append(getattr(self, 'mp_layer{}'.format(mpl_idx)))
