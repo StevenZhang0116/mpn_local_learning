@@ -124,6 +124,19 @@ connectivity. Weight and trace tensors retain their dense shapes for checkpoint
 and diagnostic compatibility. Cross-group entries do not contribute to MP
 reads, writes, or weight gradients.
 
+The default `--mp-weight-init-scale legacy` uses the original MP weight
+initialization. With `--mp-weight-init-scale active_fanin`, each MP layer
+multiplies its initial weights by `sqrt(input_width / active_inputs_per_row)`.
+Dense routing has gain 1. Global top-k uses `min(k, input_width)` active inputs
+per row. Grouped top-1 uses one for every group count, giving a gain of about
+11.31 at width 128. The option applies once, independently of RMS normalization.
+The run's JSON config records the gains in MP layer order as `mp_weight_init_gains`.
+
+For `twohop` tasks the training log reports one-hop and two-hop validation
+accuracy at each recorded step. The plot-data file includes
+`runs__<rule>__valid_one_hop` and `runs__<rule>__valid_two_hop`, indexed
+by seed and recorded step, plus the corresponding `mean__` and `std__` curves.
+
 ```bash
 python scripts/training/train_mpn.py --net dmpn --task wh_mid --hidden 16 16 \
   --mp-input-routing top1_abs --local-bias-mode exact --learning-signal exact_spatial \
