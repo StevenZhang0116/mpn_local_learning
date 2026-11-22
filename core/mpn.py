@@ -686,8 +686,9 @@ class MultiPlasticLayer(BaseNetworkFunctions):
     # Intentionally an approximation to BPTT; omitted terms can matter more
     # with longer sequences or stronger plasticity.
     # With rflo_trace_rho=None, one-sparse inputs keep every off-diagonal P zero.
-    # This includes scalar inputs and global or grouped top-1 per row, but not
-    # top<k>_abs with k > 1: components active at the same step couple.
+    # This includes scalar inputs and global or grouped top-1 per row (the active
+    # input may be a different one at every step), but not top<k>_abs with k > 1:
+    # components active at the same step couple.
 
     def reset_diag_rflo_state(self, B=1):
         """Allocate the diagonal-RFLO traces (zeroed).

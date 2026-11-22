@@ -93,8 +93,9 @@ entry of each row's weight trace. With the RFLO gain cap disabled (default),
 `local_diag_rflo` therefore gives the same **within-layer MP weight eligibility**
 as `local_exact_rowlocal`, using one trace value per synapse. Their bias updates
 match too under the default `--local-bias-mode exact` (not under `match` or
-`direct`). Lower-layer gradients
-can still differ from BPTT through the plastic states of higher layers.
+`direct`). Lower-layer gradients can still differ from BPTT through the plastic
+states of higher layers, and the input embedding is updated by its own rule
+(`--input-mode`, three-factor by default).
 
 With `k > 1` the components active at the same step couple, the weight trace gains
 off-diagonal entries, and `local_diag_rflo` is an approximation again. `k` is then
@@ -107,6 +108,18 @@ sample and time step. An output row connects only to the corresponding input
 group, so up to eight features can reach the layer while each row still has
 one active input. This preserves the uncapped diagonal MP weight eligibility
 within each layer. Cross-layer temporal credit follows `--cross-layer-steps`.
+
+What decides whether the diagonal trace is exact is the number of active inputs
+one row receives at a step, not the number the layer keeps. On a 128-wide input:
+
+| Routing | Kept per step | Active inputs per row | Diagonal weight trace |
+|---|---|---|---|
+| `group8_top1_abs` | 8, one per group | 1 | equals row-local |
+| `top8_abs` | 8, anywhere in the layer | 8 | approximation |
+
+A group's winner may be a different unit at every step. The row then reads and
+writes a different single entry of `M` each time. An entry is shaped by its own
+weight and by no other weight of the row, so the entries still never couple.
 
 Every MP layer uses the same grouping, so with equal layer widths group `g` of one
 layer feeds only group `g` of the next: the MP stack is `G` independent columns,

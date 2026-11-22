@@ -3,12 +3,13 @@ import contextlib
 import io
 import unittest
 
+import numpy as np
 import torch
 
 import _bootstrap
 import mpn
 import train_mpn
-from test_mp_input_norm import _ml_params, make_data, mp_keys
+from test_mp_input_norm import _ml_params, make_data, mp_keys, rel
 from test_mp_input_routing import script_rule_gradients
 
 
@@ -107,6 +108,46 @@ class TestGroupedTop1(unittest.TestCase):
                 keys = mp_keys(net) if cross and T == 2 else ['W1', 'b1']
                 for key in keys:
                     torch.testing.assert_close(row[key], ref[key], rtol=1e-10, atol=1e-12)
+
+    def test_changing_winners_do_not_couple_but_top_k_of_equal_count_does(self):
+        # One input sequence under two routings that keep the same two components at
+        # every step. In each group of three the largest component sits on a different
+        # unit at every step, so a grouped row uses all three of its synapses in turn.
+        np.random.seed(0)
+        torch.manual_seed(0)
+        B, T = 4, 6
+        x = 0.1 * torch.randn(B, T, 6, dtype=torch.double)
+        unit = (torch.arange(T) + torch.arange(B)[:, None]) % 3              # (B, T)
+        sign = 1.0 - 2.0 * torch.randint(0, 2, (B, T, 2)).double()
+        for group in range(2):
+            x.scatter_(-1, (3 * group + (unit + group) % 3)[..., None], 2.0 * sign[..., group:group + 1])
+        _, y, mask = make_data(B, T, 6, 2)
+        grouped = make_net([6, 6, 6, 2], 'group2_top1_abs')
+        shared = make_net([6, 6, 6, 2], 'top2_abs')
+        kept, _ = grouped._prepare_mp_input(x, 0)
+        torch.testing.assert_close(shared._prepare_mp_input(x, 0)[0], kept, rtol=0, atol=0)
+        active = kept != 0
+        self.assertTrue((active.view(B, T, 2, 3).sum(-1) == 1).all())
+        self.assertFalse((active[:, 1:] & active[:, :-1]).any())
+
+        # Grouped: a row sees one of the two. Its trace has an entry for each synapse
+        # it used and no entry between two of them, and the two rules agree.
+        diag = grouped.local_diag_rflo_gradients(x, y, mask)
+        row = grouped.local_gradients(x, y, mask)
+        for layer in grouped.mp_layers:
+            self.assertFalse((layer.P - layer.P.diagonal(dim1=-2, dim2=-1).diag_embed()).any())
+        used = grouped.mp_layers[0].P.diagonal(dim1=-2, dim2=-1) != 0        # (B, row, synapse)
+        self.assertTrue((used.sum(-1) == 3).all())
+        for key in diag:
+            torch.testing.assert_close(diag[key], row[key], rtol=1e-10, atol=1e-12)
+
+        # top2_abs: every row sees both, the pair couples, and the diagonal trace is
+        # an approximation.
+        diag = shared.local_diag_rflo_gradients(x, y, mask)
+        row = shared.local_gradients(x, y, mask)
+        P = shared.mp_layers[0].P
+        self.assertGreater((P - P.diagonal(dim1=-2, dim2=-1).diag_embed()).abs().max().item(), 1e-6)
+        self.assertGreater(rel(diag['W'], row['W']), 1e-3)
 
     def test_embedding_trace_and_residual(self):
         net = make_net([3, 6, 2], 'group3_top1_abs', embed=True, input_mode='diag_mtrace',
