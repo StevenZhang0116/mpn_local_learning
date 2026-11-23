@@ -137,13 +137,51 @@ connectivity. Weight and trace tensors retain their dense shapes for checkpoint
 and diagnostic compatibility. Cross-group entries do not contribute to MP
 reads, writes, or weight gradients.
 
+For continuous inputs within each block use `--mp-input-routing group8_dense`.
+It has the same connectivity as `group8_top1_abs` and passes all signed
+activities in each group to the MP read and Hebbian write. To encourage soft
+competition during training, add `--mp-coactivation-beta BETA` (default 0).
+For each trial, time step, and group, let $a_j$ denote a presynaptic activity
+after the optional input normalization and routing. The penalty is
+
+```math
+C_g = \frac{\sum_{j\ne k} a_j^2 a_k^2}{\max(\sum_j a_j^2, 10^{-8})^2}.
+```
+
+A silent or one-active-input group contributes zero. Two equally active inputs
+above the energy floor contribute 0.5. The objective adds `BETA * mean(C_g)`
+over groups, trials, **all** time steps (including unscored memory writes),
+and MP inputs with a producer in the network. The first MP input is included
+when the embedding is trainable. An external input has no producer to train.
+In local modes the derivative goes to the module that produced the group's
+activity through its own eligibility. BPTT differentiates the full objective.
+The training log and `runs__<rule>__train_coactivation` report the unweighted
+training penalty when enabled. Task-loss curves and the validation scheduler
+continue to use prediction loss.
+
+```bash
+python scripts/training/train_mpn.py --net dmpn --task twohop_K8_d4 --hidden 128 128 \
+  --mp-input-routing group8_dense --mp-coactivation-beta 0.01 --lr-schedule constant \
+  --rules bptt local_diag_rflo --seed 0
+python notebooks/compare_mp_eligibility.py checkpoints/<run-id>/seed0/local_diag_rflo.pt
+```
+
+Compare against the same configuration at beta 0 and a grouped top-1 control.
+The checkpoint diagnostic compares uncapped diagonal and exact row-local weight
+eligibility on identical inputs and weights. It reports each layer's relative
+Frobenius error pooled over trials and time (null for zero reference norm),
+input coactivation and RMS across-trial output standard deviation.
+`--chunk-size` defaults to one trial to limit exact-trace memory.
+
 The default `--mp-weight-init-scale legacy` uses the original MP weight
 initialization. With `--mp-weight-init-scale active_fanin`, each MP layer
 multiplies its initial weights by `sqrt(input_width / active_inputs_per_row)`.
 Dense routing has gain 1. Global top-k uses `min(k, input_width)` active inputs
 per row. Grouped top-1 uses one for every group count, giving a gain of about
 11.31 at width 128. The option applies once, independently of RMS normalization.
-The run's JSON config records the gains in MP layer order as `mp_weight_init_gains`.
+With `group<G>_dense`, active fan-in is the actual input width of each group.
+The run's JSON config records gains in MP layer order as `mp_weight_init_gains`.
+An uneven group-dense layer with active fan-in scaling has one gain per group.
 
 For `twohop` tasks the training log reports one-hop and two-hop validation
 accuracy at each recorded step. The plot-data file includes
