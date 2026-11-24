@@ -174,12 +174,13 @@ class TestInputRouting(unittest.TestCase):
 
     def test_cli_default_and_run_metadata(self):
         self.assertEqual(train_mpn._parse_args([]).mp_input_routing, 'dense')
-        args = train_mpn._parse_args(['--mp-input-routing', 'top1_abs'])
-        with patch.object(train_mpn, 'MP_INPUT_ROUTING', args.mp_input_routing):
-            self.assertEqual(train_mpn.build_params()[2]['mp_input_routing'], 'top1_abs')
-            cfg = train_mpn._cfg()
-            self.assertEqual(cfg.mp_input_routing, 'top1_abs')
-            self.assertIn('_routing-top1_abs', train_common.param_tag(cfg))
+        for routing in ('top1_abs', 'cyclic_top1'):
+            args = train_mpn._parse_args(['--mp-input-routing', routing])
+            with patch.object(train_mpn, 'MP_INPUT_ROUTING', args.mp_input_routing):
+                self.assertEqual(train_mpn.build_params()[2]['mp_input_routing'], routing)
+                cfg = train_mpn._cfg()
+                self.assertEqual(cfg.mp_input_routing, routing)
+                self.assertIn(f'_routing-{routing}', train_common.param_tag(cfg))
 
 
 class TestTopKRouting(unittest.TestCase):

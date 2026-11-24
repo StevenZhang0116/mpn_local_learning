@@ -77,7 +77,7 @@ initialization and sees the same data. One invocation writes one run ID,
 `<model>_<task>_<YYYYMMDD_HHMMSS>_<hash>`, shared by `figure/`, `checkpoints/` and
 `log/`; `python scripts/training/train_mpn.py --help` lists every flag.
 
-### Sparse MP-layer inputs (top-k routing)
+### Sparse MP-layer inputs
 
 With `--mp-input-routing top<k>_abs` (`top1_abs`, `top4_abs`, …), each MP layer
 keeps the `k` largest absolute components of its input per sample and time step,
@@ -87,7 +87,16 @@ read, Hebbian write and eligibility. Residual skips carry the full stream. A lay
 whose input has `k` or fewer components is left dense. The default is
 `--mp-input-routing dense`.
 
-`top1_abs` provides a control for temporal credit assignment in deep MPNs. Starting
+With `--mp-input-routing cyclic_top1`, MP layer `l` keeps input channel
+`(t + l) % input_width` at trial step `t` (both zero-based), with its signed
+value after any RMS normalization. Every trial starts at step zero in training
+and evaluation. For width 4, the first layer visits 0, 1, 2, 3, 0 and the
+second visits 1, 2, 3, 0, 1. When driving a net one step at a time, pass the
+trial-relative `seq_idx=t` to `forward` or `network_step`. A layer first
+revisits a written column after `input_width` steps. If the trial length is
+at most that width, the layer cannot read a Hebbian write from earlier in the trial.
+
+Both `top1_abs` and `cyclic_top1` provide controls for temporal credit assignment. Starting
 from zero sensitivity, a Hebbian write can update only the winning diagonal
 entry of each row's weight trace. With the RFLO gain cap disabled (default),
 `local_diag_rflo` therefore gives the same **within-layer MP weight eligibility**
@@ -106,7 +115,7 @@ The default `--mp-weight-init-scale legacy` uses the original MP weight
 initialization. With `--mp-weight-init-scale active_fanin`, each MP layer
 multiplies its initial weights by `sqrt(input_width / active_inputs_per_row)`.
 Dense routing has gain 1. `top<k>_abs` uses `min(k, input_width)` active inputs
-per row, so `top1_abs` has a gain of about 11.31 at width 128. The option applies
+per row. Both top-1 modes have a gain of about 11.31 at width 128. The option applies
 once, independently of RMS normalization. The run's JSON config records the gains
 in MP layer order as `mp_weight_init_gains`.
 

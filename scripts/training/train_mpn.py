@@ -148,7 +148,7 @@ INPUT_MODE = "match"
 # locality: direct for diagonal RFLO, exact for row-local). local_direct always
 # uses direct and bptt always uses autograd. Default 'exact' (2026-11-20; it was
 # 'exact' until 2026-10, then 'direct', then 'match'): both trace-based rules keep
-# the exact bias trace, so under top1_abs routing (and no RFLO gain cap)
+# the exact bias trace, so under either top-1 routing (and no RFLO gain cap)
 # local_diag_rflo equals local_exact_rowlocal on biases as well as weights. With
 # 'match', diagonal RFLO drops its bias trace (the default of the runs made between
 # 2026-10 and 2026-11-20). The --dfa preset selects direct.
@@ -209,10 +209,10 @@ MP_INPUT_NORM_SKIP_FIRST = False
 ACTIVATIONS = ("tanh", "relu", "softplus", "sigmoid", "linear")
 ACTIVATION = "tanh"
 # Presynaptic routing in every MP layer, after any per-layer RMS norm: "dense" (all
-# components) or "top<k>_abs" (the k largest-magnitude ones per sample and step,
-# e.g. top1_abs, top4_abs; a layer whose input has k or fewer components stays
-# dense). The forward read, the Hebbian write and the eligibility use the routed
-# vector; the residual skip carries the full stream. With top1_abs (and no RFLO
+# components), "top<k>_abs" (largest magnitudes), or "cyclic_top1" (one input
+# at index (trial step + MP layer index) modulo the layer's input width).
+# The forward read, Hebbian write and eligibility use the routed vector;
+# the residual skip carries the full stream. With either top-1 mode (and no RFLO
 # gain cap) local_diag_rflo's MP weight eligibility equals local_exact_rowlocal's;
 # k > 1 does not have that property. --mp-input-routing on CLI.
 MP_INPUT_ROUTING = "dense"
@@ -700,15 +700,15 @@ def parse_arguments(argv=None):
                    default=MP_WEIGHT_INIT_SCALE,
                    help="Scale new MP weights by sqrt(input width / active inputs per row) "
                         "with active_fanin. The default legacy uses the original initialization.")
-    g.add_argument("--mp-input-routing", default=MP_INPUT_ROUTING, metavar="{dense,top<k>_abs}",
+    g.add_argument("--mp-input-routing", default=MP_INPUT_ROUTING, metavar="{dense,top<k>_abs,cyclic_top1}",
                    help="presynaptic routing in every MP layer. top<k>_abs (top1_abs, top4_abs, "
                         "...) keeps the k signed largest-magnitude components per sample and time "
                         "step after any RMS norm (lower index on ties) and zeroes the rest; a "
-                        "layer whose input has k or fewer components is left dense. The residual "
-                        "skip carries the original stream. Only top1_abs makes local_diag_rflo's "
-                        "MP weight eligibility equal local_exact_rowlocal's, and only with the "
-                        "RFLO trace-gain cap off (--rflo-trace-rho unset, the default): wherever "
-                        "the cap takes effect the two differ. Default: %(default)s.")
+                        "layer whose input has k or fewer components is left dense. cyclic_top1 "
+                        "keeps channel (trial step + MP layer index) modulo input width, both "
+                        "indices starting at zero. The residual skip carries the original stream. "
+                        "Both top-1 modes give exact within-layer diagonal MP weight eligibility "
+                        "with the RFLO trace-gain cap off (--rflo-trace-rho unset). Default: %(default)s.")
     g.add_argument("--mp-input-norm", choices=["none", "rms"], default=MP_INPUT_NORM,
                    help="per-step RMS normalization of every MP layer's presynaptic input "
                         "(x_hat = x / sqrt(mean(x^2) + eps), so ||x_hat||^2 equals the fan-in "
@@ -963,9 +963,8 @@ def validate_config(p, args):
                 "use match or an explicit input mode")
     try:
         mpn.mp_input_routing_k(args.mp_input_routing)
-    except ValueError:
-        p.error(f"--mp-input-routing must be dense or top<k>_abs with k >= 1 "
-                f"(e.g. top1_abs, top4_abs), got {args.mp_input_routing!r}")
+    except ValueError as exc:
+        p.error(f"--mp-input-routing: {exc}")
     if (args.mp_input_norm != 'none' and not args.mp_input_norm_skip_first
             and args.input_mode in ('diag_mtrace', 'paired')):
         p.error(f"--mp-input-norm {args.mp_input_norm} is not supported with --input-mode "
