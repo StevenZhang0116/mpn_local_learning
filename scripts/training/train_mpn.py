@@ -148,7 +148,7 @@ INPUT_MODE = "match"
 # locality: direct for diagonal RFLO, exact for row-local). local_direct always
 # uses direct and bptt always uses autograd. Default 'exact' (2026-11-20; it was
 # 'exact' until 2026-10, then 'direct', then 'match'): both trace-based rules keep
-# the exact bias trace, so under either top-1 routing (and no RFLO gain cap)
+# the exact bias trace, so under any top-1 routing (and no RFLO gain cap)
 # local_diag_rflo equals local_exact_rowlocal on biases as well as weights. With
 # 'match', diagonal RFLO drops its bias trace (the default of the runs made between
 # 2026-10 and 2026-11-20). The --dfa preset selects direct.
@@ -209,10 +209,10 @@ MP_INPUT_NORM_SKIP_FIRST = False
 ACTIVATIONS = ("tanh", "relu", "softplus", "sigmoid", "linear")
 ACTIVATION = "tanh"
 # Presynaptic routing in every MP layer, after any per-layer RMS norm: "dense" (all
-# components), "top<k>_abs" (largest magnitudes), or "cyclic_top1" (one input
-# at index (trial step + MP layer index) modulo the layer's input width).
-# The forward read, Hebbian write and eligibility use the routed vector;
-# the residual skip carries the full stream. With either top-1 mode (and no RFLO
+# components), "top<k>_abs" (largest magnitudes), "cyclic_top1" (indexed by trial
+# step and layer), or "row_top1_abs" (one winner per neuron with fixed preferences).
+# The forward read, Hebbian write and eligibility use the routed input, and the
+# residual skip carries the full stream. With a top-1 mode (and no RFLO
 # gain cap) local_diag_rflo's MP weight eligibility equals local_exact_rowlocal's;
 # k > 1 does not have that property. --mp-input-routing on CLI.
 MP_INPUT_ROUTING = "dense"
@@ -521,9 +521,7 @@ def forward_outputs(net, inputs):
             outs.append(out)
     else:  # MultiPlasticNet (single MP layer, no embedding)
         # Apply the same per-layer normalization and routing used in training.
-        inputs, _ = net._prepare_mp_input(inputs, layer_idx=0)
-        for t in range(T):
-            x_t = inputs[:, t, :]
+        for x_t in net._mp_input_steps(inputs):
             hidden_pre, _ = net.mp_layer(x_t)
             hidden = net.act_fn(hidden_pre)
             out = torch.einsum('iI,BI->Bi', net.W_output, hidden) + net.b_output.unsqueeze(0)
@@ -700,14 +698,15 @@ def parse_arguments(argv=None):
                    default=MP_WEIGHT_INIT_SCALE,
                    help="Scale new MP weights by sqrt(input width / active inputs per row) "
                         "with active_fanin. The default legacy uses the original initialization.")
-    g.add_argument("--mp-input-routing", default=MP_INPUT_ROUTING, metavar="{dense,top<k>_abs,cyclic_top1}",
+    g.add_argument("--mp-input-routing", default=MP_INPUT_ROUTING, metavar="{dense,top<k>_abs,cyclic_top1,row_top1_abs}",
                    help="presynaptic routing in every MP layer. top<k>_abs (top1_abs, top4_abs, "
                         "...) keeps the k signed largest-magnitude components per sample and time "
                         "step after any RMS norm (lower index on ties) and zeroes the rest; a "
                         "layer whose input has k or fewer components is left dense. cyclic_top1 "
                         "keeps channel (trial step + MP layer index) modulo input width, both "
                         "indices starting at zero. The residual skip carries the original stream. "
-                        "Both top-1 modes give exact within-layer diagonal MP weight eligibility "
+                        "row_top1_abs selects the largest gain * abs(input) separately per neuron "
+                        "using fixed positive gains. Top-1 modes give exact within-layer diagonal MP weight eligibility "
                         "with the RFLO trace-gain cap off (--rflo-trace-rho unset). Default: %(default)s.")
     g.add_argument("--mp-input-norm", choices=["none", "rms"], default=MP_INPUT_NORM,
                    help="per-step RMS normalization of every MP layer's presynaptic input "

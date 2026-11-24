@@ -55,14 +55,14 @@ def _ml_params(bounds=False, matrix=False):
 def build_deep(arch, *, norm='rms', residual=False, cross=0, rule='local_exact_rowlocal',
                feedback='exact_spatial', embed=True, input_mode='match',
                learning_signal='global', bounds=False, matrix=False, seed=0, eps=1e-5,
-               skip_first=False):
+               skip_first=False, routing='dense'):
     np.random.seed(seed)
     torch.manual_seed(seed)
     npar = {'n_neurons': arch, 'loss_type': 'MSE', 'activation': 'tanh',
             'output_bias': True, 'output_matrix': '', 'dt': 40,
             'feedback_mode': feedback, 'mp_residual': residual,
             'cross_layer_steps': cross, 'learning_rule': rule,
-            'input_mode': input_mode, 'learning_signal': learning_signal,
+            'input_mode': input_mode, 'learning_signal': learning_signal, 'mp_input_routing': routing,
             'mp_input_norm_skip_first': skip_first,
             'ml_params': _ml_params(bounds, matrix)}
     if norm is not None:
@@ -87,12 +87,12 @@ def build_deep(arch, *, norm='rms', residual=False, cross=0, rule='local_exact_r
 
 
 def build_single(n_in, n_hid, n_out, *, norm='rms', rule='local_exact_rowlocal', seed=0,
-                 skip_first=False):
+                 skip_first=False, routing='dense'):
     np.random.seed(seed)
     torch.manual_seed(seed)
     npar = {'n_neurons': [n_in, n_hid, n_out], 'loss_type': 'MSE', 'activation': 'tanh',
             'output_bias': True, 'output_matrix': '', 'dt': 40,
-            'learning_rule': rule, 'feedback_mode': 'exact_spatial',
+            'learning_rule': rule, 'feedback_mode': 'exact_spatial', 'mp_input_routing': routing,
             'mp_input_norm_skip_first': skip_first,
             'ml_params': _ml_params()}
     if norm is not None:
