@@ -173,7 +173,7 @@ tag gains `-skip0`.
 * `mpn.MultiPlasticNetBase`: config parsing (incl. `mp_input_norm_skip_first`),
   `_mp_input_norm_forward(x, layer_idx)`,
   `_mp_input_norm_backward`, and `_prepare_mp_input` (steps and sequences).
-  With `--mp-input-routing top<k>_abs`, selection follows normalization. Skipping
+  For both `top<k>_abs` and `cyclic_top1`, selection follows normalization. Skipping
   the first layer's normalization still routes its input. Local backprojection
   applies the winners' mask before the RMS transpose Jacobian.
 * `mpn.MultiPlasticNet`: `forward`, `network_step`, `bptt_gradients`,

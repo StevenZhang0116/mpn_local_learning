@@ -57,6 +57,7 @@ import torch.nn.functional as F
 from torch.nn.init import orthogonal_
 
 import math
+import operator
 import numpy as np
 import copy
 import re
@@ -1187,13 +1188,15 @@ _TOP_K_ROUTING = re.compile(r"top([1-9]\d*)_abs")
 
 def mp_input_routing_k(routing):
     """How many presynaptic components an MP layer keeps under `routing`: None for
-    'dense' (all of them), k for 'top<k>_abs' with k >= 1 ('top1_abs', 'top4_abs').
+    'dense' (all of them), one for 'cyclic_top1', or k for 'top<k>_abs'.
     Any other name raises ValueError."""
     if routing == 'dense':
         return None
+    if routing == 'cyclic_top1':
+        return 1
     match = _TOP_K_ROUTING.fullmatch(routing) if isinstance(routing, str) else None
     if match is None:
-        raise ValueError("mp_input_routing must be 'dense' or 'top<k>_abs' with k >= 1 "
+        raise ValueError("mp_input_routing must be 'dense', 'cyclic_top1' or 'top<k>_abs' with k >= 1 "
                          f"(e.g. 'top1_abs', 'top4_abs'), got {routing!r}")
     return int(match.group(1))
 
@@ -1215,6 +1218,24 @@ def _top_abs_indices(x, k):
         return x.abs().argmax(dim=-1, keepdim=True)
     # Ascending stable sort of -|x|: equal magnitudes keep their index order.
     return torch.sort(-x.abs(), dim=-1, stable=True).indices[..., :k]
+
+
+def _cyclic_top1_indices(x, layer_idx, seq_idx):
+    """Indices shared across the batch. A whole sequence starts at zero by default."""
+    if x.ndim == 2 and seq_idx is None:
+        raise ValueError("cyclic_top1 requires seq_idx=t for a single time step")
+    start = 0 if seq_idx is None else operator.index(seq_idx)
+    if start < 0:
+        raise ValueError("seq_idx must be nonnegative")
+    width = x.size(-1)
+    if x.ndim == 2:
+        indices = torch.full((1,), (start + layer_idx) % width, dtype=torch.long, device=x.device)
+    elif x.ndim == 3:
+        times = torch.arange(x.size(1), device=x.device)
+        indices = ((times + start + layer_idx) % width).unsqueeze(-1)
+    else:
+        raise ValueError("cyclic_top1 expects [batch, width] or [batch, time, width]")
+    return indices.expand(*x.shape[:-1], 1)
 
 
 def _keep_winners(x, winners):
@@ -1350,7 +1371,7 @@ class MultiPlasticNetBase(BaseNetwork):
         # travel from x_hat back to the stream are mapped through the transpose
         # Jacobian  J^T g = (g - x_hat * <g, x_hat>/d) / r  (see _mp_input_norm_backward).
         # Routing, applied after the norm: 'dense' keeps x_hat whole, 'top<k>_abs'
-        # keeps its k largest-magnitude components at each step (_prepare_mp_input).
+        # keeps its k largest-magnitude components, and 'cyclic_top1' selects by time and layer.
         # The name is read at every step, so it can be changed on a built net.
         self.mp_input_routing = net_params.get('mp_input_routing', 'dense')
         mp_input_routing_k(self.mp_input_routing)   # rejects any other name
@@ -1410,16 +1431,20 @@ class MultiPlasticNetBase(BaseNetwork):
         r = torch.sqrt(x.square().mean(dim=-1, keepdim=True) + self.mp_input_norm_eps)
         return x / r, r
 
-    def _prepare_mp_input(self, x, layer_idx):
+    def _prepare_mp_input(self, x, layer_idx, *, seq_idx=None):
         """Apply RMS then routing along the last axis (step or full sequence).
         'top<k>_abs' keeps the k largest-magnitude components; an input with k or
-        fewer components is left whole. Cache the selected indices for the manual
+        fewer components is left whole. 'cyclic_top1' reads (time + layer) % width.
+        seq_idx is the trial step or the start of a sequence slice. Cache indices for the manual
         VJP, even on ties and all-zero inputs.
         """
         normalized, rms = self._mp_input_norm_forward(x, layer_idx)
         k = mp_input_routing_k(self.mp_input_routing)
         if k is not None and x.size(-1) > k:
-            winners = _top_abs_indices(normalized, k)
+            if self.mp_input_routing == 'cyclic_top1':
+                winners = _cyclic_top1_indices(normalized, layer_idx, seq_idx)
+            else:
+                winners = _top_abs_indices(normalized, k)
             context = _MPInputJacobian(winners, normalized if rms is not None else None, rms)
             return _keep_winners(normalized, winners), context
         context = _MPInputJacobian(None, normalized, rms) if rms is not None else None
@@ -1589,9 +1614,9 @@ class MultiPlasticNet(MultiPlasticNetBase):
                 "net (its only MP layer is layer 0); drop it, or use DeepMultiPlasticNet "
                 "with at least two MP layers.")
 
-    def forward(self, inputs, run_mode='minimal', verbose=False):
+    def forward(self, inputs, run_mode='minimal', verbose=False, *, seq_idx=None):
 
-        x, _ = self._prepare_mp_input(inputs, layer_idx=0)
+        x, _ = self._prepare_mp_input(inputs, layer_idx=0, seq_idx=seq_idx)
         return self._forward_mp_input(x, run_mode)
 
     def _forward_mp_input(self, x, run_mode):
@@ -1614,7 +1639,7 @@ class MultiPlasticNet(MultiPlasticNetBase):
 
         return output, hidden, db
 
-    def network_step(self, current_input, run_mode='minimal', verbose=False):
+    def network_step(self, current_input, run_mode='minimal', verbose=False, *, seq_idx=None):
         """
         Performs a single batch pass forward for the network. This mostly consists of a forward pass and
         the associated updates to internal states (i.e. the modulations)
@@ -1624,7 +1649,7 @@ class MultiPlasticNet(MultiPlasticNetBase):
 
         assert len(current_input.shape) == 2
 
-        x_in, _ = self._prepare_mp_input(current_input, layer_idx=0)
+        x_in, _ = self._prepare_mp_input(current_input, layer_idx=0, seq_idx=seq_idx)
         output, current_hidden, db = self._forward_mp_input(x_in, run_mode)
         self.mp_layer.update_M_matrix(x_in, current_hidden)
 
@@ -2239,12 +2264,12 @@ class DeepMultiPlasticNet(MultiPlasticNetBase):
             return inputs + self._branch_scales[n] * activation
         return activation
 
-    def forward(self, inputs, run_mode='minimal', verbose=False):
+    def forward(self, inputs, run_mode='minimal', verbose=False, *, seq_idx=None):
         """Public forward API; raw block activities are internal to the M write."""
-        output, activities, db, _, _ = self._forward_stack(inputs, run_mode, verbose)
+        output, activities, db, _, _ = self._forward_stack(inputs, run_mode, verbose, seq_idx=seq_idx)
         return output, activities, db
 
-    def _forward_stack(self, inputs, run_mode='minimal', verbose=False):
+    def _forward_stack(self, inputs, run_mode='minimal', verbose=False, *, seq_idx=None):
         """Forward with raw block activities, retaining their autograd graph."""
         # 2025-11-19: the x_t in the MPN paper is the "input to MPN layer"
         # namely after the MLP 
@@ -2268,7 +2293,7 @@ class DeepMultiPlasticNet(MultiPlasticNetBase):
             # Hebbian write) consumes the optionally normalized x_in; the identity
             # skip below carries the UN-normalized stream (pre-norm placement).
             layer_input_old = layer_input
-            x_in, _ = self._prepare_mp_input(layer_input, layer_idx=mpl_idx)
+            x_in, _ = self._prepare_mp_input(layer_input, layer_idx=mpl_idx, seq_idx=seq_idx)
             mp_inputs.append(x_in)
             hidden_pre, db_mp = mp_layer(x_in, run_mode=run_mode)
 
@@ -2314,7 +2339,7 @@ class DeepMultiPlasticNet(MultiPlasticNetBase):
 
         # current_input is per-time input, so has shape (batch_size, input_size)
         output, mpl_activities, db, block_activities, mp_inputs = self._forward_stack(
-            current_input, run_mode=run_mode, verbose=verbose)
+            current_input, run_mode=run_mode, verbose=verbose, seq_idx=seq_idx)
 
         # M updated internally when this is called
         for mpl_idx, mp_layer in enumerate(self.mp_layers):
@@ -2444,7 +2469,7 @@ class DeepMultiPlasticNet(MultiPlasticNetBase):
     # every layer's MODULATED weights W_eff (mult or add). Both read the
     # frozen M_{t-1}, so they must run before any layer advances its M.
 
-    def _forward_local_stack(self, u_t, *, return_blocks=False, return_norm=False):
+    def _forward_local_stack(self, u_t, *, seq_idx=None, return_blocks=False, return_norm=False):
         """Forward one time step through the whole stack WITHOUT updating any M.
 
         Returns (output, h, z, phi_p, embed_pre) with the zero-based indexing the
@@ -2475,7 +2500,7 @@ class DeepMultiPlasticNet(MultiPlasticNetBase):
         blocks = []
         norm = []
         for n, mp in enumerate(self.mp_layers):
-            x_in, context = self._prepare_mp_input(h[-1], layer_idx=n)
+            x_in, context = self._prepare_mp_input(h[-1], layer_idx=n, seq_idx=seq_idx)
             norm.append((x_in, context))
             z_n, _ = mp(x_in)               # uses this layer's M_{t-1}
             phi_p.append(self.act_fn_p(z_n))
@@ -2834,7 +2859,7 @@ class DeepMultiPlasticNet(MultiPlasticNetBase):
         for t in range(T):
             u_t = inputs[:, t, :]
             output, h, z, phi_p, embed_pre, blocks, norm = self._forward_local_stack(
-                u_t, return_blocks=True, return_norm=True)
+                u_t, seq_idx=t, return_blocks=True, return_norm=True)
             outputs[:, t, :] = output
             if aux_outputs:
                 for k, q_k in enumerate(self._head_outputs(h)):
@@ -3029,7 +3054,7 @@ class DeepMultiPlasticNet(MultiPlasticNetBase):
             #    (after any normalization and routing) and is what its write and its
             #    eligibility traces must see.
             output, h, z, phi_p, embed_pre, blocks, norm = self._forward_local_stack(
-                u_t, return_blocks=True, return_norm=True)
+                u_t, seq_idx=t, return_blocks=True, return_norm=True)
             x_in = [pair[0] for pair in norm]
             if need_outputs:
                 outputs[:, t, :] = output

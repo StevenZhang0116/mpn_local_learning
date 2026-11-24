@@ -26,7 +26,7 @@ class TestRoutedInitialization(unittest.TestCase):
             widths = [7] if single else [5, 4]
             cls = mpn.MultiPlasticNet if single else mpn.DeepMultiPlasticNet
             for routing, k in [('dense', None), ('top20_abs', 20), ('top3_abs', 3),
-                               ('top1_abs', 1)]:
+                               ('top1_abs', 1), ('cyclic_top1', 1)]:
                 with self.subTest(single=single, routing=routing):
                     params = dict(n_neurons=[7, 4, 2] if single else [7, 4, 3, 2],
                                   output_matrix='', ml_params=_ml_params(), dt=40,
