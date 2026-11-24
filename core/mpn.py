@@ -13,8 +13,8 @@ That comparison covers only the BASELINE the archive implements. Everything adde
 since the refactor exists only in this file and is checked against independent
 autograd oracles by the other tests instead: local rules on more than one MP layer,
 the feedback and learning-signal modes, the input modes, additive MP layers, residual
-scaling, MP-input normalization, top-k and grouped top-1 routing, scaled-tanh writes
-and the RFLO trace-gain cap.
+scaling, MP-input normalization and top-k routing, scaled-tanh writes and the RFLO
+trace-gain cap.
 
 What is optimized (vs mpn_archive.py), all result-preserving:
   Forward / BPTT
@@ -227,76 +227,6 @@ def masked_cross_entropy_loss_and_grad(output, labels, mask):
     return loss, grad_output
 
 
-def _group_sizes(width, groups):
-    q, rem = divmod(width, groups)
-    return [q + (g < rem) for g in range(groups)]
-
-
-class _MPGroups(nn.Module):
-    """Fixed contiguous input/output groups. The first remainder groups get one extra unit."""
-    def __init__(self, groups, n_input, n_output):
-        super().__init__()
-        if groups > min(n_input, n_output):
-            raise ValueError(f"{groups} MP groups need at least one input and output per group "
-                             f"(layer dimensions {n_input} -> {n_output})")
-
-        inputs = torch.tensor(_group_sizes(n_input, groups))
-        outputs = torch.tensor(_group_sizes(n_output, groups))
-        labels = torch.arange(groups)
-        pre = labels.repeat_interleave(inputs)
-        post = labels.repeat_interleave(outputs)
-        self.register_buffer('connections', post[:, None] == pre, persistent=False)
-        self.register_buffer('starts', inputs.cumsum(0) - inputs, persistent=False)
-        # At most two rectangular views, even when widths are not divisible by G.
-        width, extra = divmod(n_input, groups)
-        self.spans = [(count, size) for count, size in
-                      ((extra, width + 1), (groups - extra, width)) if count]
-
-    def _blocks(self, x):
-        start = 0
-        for count, width in self.spans:
-            length = count * width
-            yield x.narrow(-1, start, length).unflatten(-1, (count, width))
-            start += length
-
-    def winners(self, x):
-        local = [block.abs().argmax(-1) for block in self._blocks(x)]
-        return torch.cat(local, dim=-1) + self.starts
-
-    def mean(self, x):
-        """Per-group feature mean, broadcast back to the input coordinates."""
-        parts = [block.mean(-1, keepdim=True).expand_as(block).flatten(-2)
-                 for block in self._blocks(x)]
-        return torch.cat(parts, dim=-1)
-
-
-def group_coactivation(x, groups=None, *, with_gradient=False):
-    """Mean normalized off-diagonal energy over samples and groups at one step.
-
-    sum(j != k) x_j² x_k² / max(sum(x²), 1e-8)². The optional analytical
-    derivative has x's shape and includes the same sample and group average.
-    Work and storage are linear in the number of input features.
-    """
-    blocks = groups._blocks(x) if groups is not None else (x.unsqueeze(-2),)
-    count = x.shape[0] * (len(groups.starts) if groups is not None else 1)
-    total = 0.
-    gradients = []
-    for block in blocks:
-        a = block.float() if block.dtype in (torch.float16, torch.bfloat16) else block
-        energy = a.square()
-        summed = energy.sum(-1, keepdim=True)
-        denom = summed.clamp_min(1e-8)
-        p = energy / denom
-        mass = p.sum(-1, keepdim=True)
-        value = mass.square() - p.square().sum(-1, keepdim=True)
-        total = total + value.sum()
-        if with_gradient:
-            # Differentiate the denominator only above the energy floor.
-            factor = mass - p - value * (summed >= 1e-8)
-            gradients.append(((4. / count) * a * factor / denom).flatten(-2).to(x.dtype))
-    return total / count, torch.cat(gradients, -1) if with_gradient else None
-
-
 class MultiPlasticLayer(BaseNetworkFunctions):
     """
     Fully-connected layer with multi-plasticity.
@@ -307,8 +237,7 @@ class MultiPlasticLayer(BaseNetworkFunctions):
     and "update_M_matrix" functions. The latter needs to be called after every
     forward pass where the modulations should be updated.
     """
-    def __init__(self, ml_params, output_matrix, verbose=True, input_groups=1,
-                 weight_init_gain=1.0):
+    def __init__(self, ml_params, output_matrix, verbose=True, weight_init_gain=1.0):
         super().__init__()
 
         init_string=''
@@ -333,8 +262,6 @@ class MultiPlasticLayer(BaseNetworkFunctions):
 
         self.n_input = ml_params['n_input']
         self.n_output = ml_params['n_output']
-        self.input_groups = (_MPGroups(input_groups, self.n_input, self.n_output)
-                             if input_groups > 1 else None)
 
         init_string += '  MP Layer{} parameters:\n'.format(self.mp_layer_name)
         init_string += '    n_neurons - input: {}, output: {}'.format(
@@ -364,11 +291,7 @@ class MultiPlasticLayer(BaseNetworkFunctions):
             dtype=torch.float
         )
 
-        W_tensor = self.connected(W_tensor)
-        if isinstance(weight_init_gain, list):  # uneven group-dense input fan-ins
-            rows = torch.tensor(_group_sizes(self.n_output, input_groups))
-            W_tensor.mul_(W_tensor.new_tensor(weight_init_gain).repeat_interleave(rows)[:, None])
-        elif weight_init_gain != 1.0:
+        if weight_init_gain != 1.0:
             W_tensor.mul_(weight_init_gain)
         if W_freeze:
             print("MPN Layer W Frozen")
@@ -479,7 +402,7 @@ class MultiPlasticLayer(BaseNetworkFunctions):
         """
 
         self.M = torch.ones(B, *self.W.shape, device=self.W.device) #shape: (B, n_output, n_input) = (B, post, pre)
-        self.M = self.M * self.connected(self.M_init).unsqueeze(0) # (B, n_input, n_output) x (1, n_input, n_output)
+        self.M = self.M * self.M_init.unsqueeze(0) # (B, n_input, n_output) x (1, n_input, n_output)
 
         self.M_pre = torch.zeros_like(self.M)
 
@@ -538,18 +461,13 @@ class MultiPlasticLayer(BaseNetworkFunctions):
     assert_local_assoc_config = assert_local_config
     assert_exact_rowlocal_config = assert_local_config
 
-    def connected(self, tensor):
-        """Project the last two axes (post, pre) onto this layer's physical connections."""
-        groups = getattr(self, 'input_groups', None)  # also supports old full-model checkpoints
-        return tensor if groups is None else tensor * groups.connections
-
     def _direct_weight_factor(self):
         """Elementwise dW_eff/dW with M fixed: 1+M (mult), 1 (add)."""
-        return self.connected(1.0 + self.M if self.mp_type == 'mult' else torch.ones_like(self.M))
+        return 1.0 + self.M if self.mp_type == 'mult' else torch.ones_like(self.M)
 
     def _modulation_read_weight(self):
         """Elementwise dW_eff/dM: W (mult), 1 (add); not the spatial W_eff."""
-        return self.connected(self.W if self.mp_type == 'mult' else torch.ones_like(self.W))
+        return self.W if self.mp_type == 'mult' else torch.ones_like(self.W)
 
     def _diagonal_weight_factor(self):
         """Direct weight sensitivity plus the same-synapse modulation trace."""
@@ -638,7 +556,7 @@ class MultiPlasticLayer(BaseNetworkFunctions):
             elif ptype == 'matrix':
                 return p.reshape(n_out, n_in)
             raise ValueError(f"param_type {ptype} not recognized")
-        return self.connected(expand(self.eta, self.eta_type)), expand(self.lam, self.lam_type)
+        return expand(self.eta, self.eta_type), expand(self.lam, self.lam_type)
 
     def update_exact_rowlocal_traces(self, x, E, R, update_mask=None, eta_lam=None):
         """Advance the eligibility traces one step (uses M_t's eta/lam):
@@ -718,9 +636,8 @@ class MultiPlasticLayer(BaseNetworkFunctions):
     # Intentionally an approximation to BPTT; omitted terms can matter more
     # with longer sequences or stronger plasticity.
     # With rflo_trace_rho=None, one-sparse inputs keep every off-diagonal P zero.
-    # This includes scalar inputs and global or grouped top-1 per row (the active
-    # input may be a different one at every step), but not top<k>_abs with k > 1:
-    # components active at the same step couple.
+    # This includes scalar inputs and per-step top1_abs routing, but not
+    # top<k>_abs with k > 1: components active at the same step couple.
 
     def reset_diag_rflo_state(self, B=1):
         """Allocate the diagonal-RFLO traces (zeroed).
@@ -879,7 +796,6 @@ class MultiPlasticLayer(BaseNetworkFunctions):
         hard:   M_new = clip(r*raw + (1-r)*M_old), preserving legacy behavior.
         M_pre is the argument of the activation in the selected convention.
         """
-        raw = self.connected(raw)
         if self.m_act == 'scaled_tanh':
             self.M_pre = raw
             candidate = self.m_scale * torch.tanh(raw / self.m_scale)
@@ -889,9 +805,6 @@ class MultiPlasticLayer(BaseNetworkFunctions):
             self.M = self.m_act_fn(self.M_pre)
             if self.modulation_bounds:
                 self.M = self._apply_modulation_bounds(self.M)
-        # Disconnected states cannot store a write, including for additive modulation
-        # and nonlinearities/bounds that map zero to a nonzero value.
-        self.M = self.connected(self.M)
         self._finalize_local_traces()
         frozen = getattr(self, '_plasticity_freeze_mask', None)
         if frozen is not None:
@@ -1047,9 +960,8 @@ class MultiPlasticLayer(BaseNetworkFunctions):
         ell_pre: (B, post), usually ell * phi_prime.
         returns: (B, pre), sum_i ell_pre_i W_eff_iI.
         """
-        weight = self.connected(self.W)
-        base = ell_pre.matmul(weight)
-        plastic_w = weight.unsqueeze(0) * self.M if self.mp_type == 'mult' else self.connected(self.M)
+        base = ell_pre.matmul(self.W)
+        plastic_w = self.W.unsqueeze(0) * self.M if self.mp_type == 'mult' else self.M
         plastic = torch.bmm(ell_pre.unsqueeze(1), plastic_w).squeeze(1)
         return base + plastic
 
@@ -1219,7 +1131,7 @@ class MultiPlasticLayer(BaseNetworkFunctions):
         elif self.mp_type == 'add':
             modulated_weights = W.unsqueeze(0) + M
 
-        return self.connected(modulated_weights)
+        return modulated_weights
 
     def forward(self, x, run_mode='minimal'):
         """
@@ -1247,12 +1159,11 @@ class MultiPlasticLayer(BaseNetworkFunctions):
         #   plastic = bmm(W⊙M or M, x)               (the genuinely batched part)
         # Same math, reordered: one fewer (B,i,I) temporary (no W_eff add) and the
         # static term routes through an optimized dense-linear kernel.
-        weight = self.connected(self.W)
-        static = F.linear(x, weight)                          # (B, i) = x @ Wᵀ
+        static = F.linear(x, self.W)                          # (B, i) = x @ Wᵀ
         if self.mp_type == 'mult':
-            plastic_w = weight.unsqueeze(0) * self.M          # (B, i, I) = W⊙M
+            plastic_w = self.W.unsqueeze(0) * self.M          # (B, i, I) = W⊙M
         else:  # 'add'
-            plastic_w = self.connected(self.M)                                # (B, i, I)
+            plastic_w = self.M                                # (B, i, I)
         plastic = torch.bmm(plastic_w, x.unsqueeze(-1)).squeeze(-1)   # (B, i)
         pre_act_no_bias = static + plastic
 
@@ -1272,51 +1183,29 @@ class MultiPlasticLayer(BaseNetworkFunctions):
         return pre_act, db
 
 _TOP_K_ROUTING = re.compile(r"top([1-9]\d*)_abs")
-_GROUP_ROUTING = re.compile(r"group([1-9]\d*)_(top1_abs|dense)")
-
-
-def _mp_routing_layout(routing):
-    """Return (winners per group, group count). Dense has no winner limit."""
-    if routing == 'dense':
-        return None, 1
-    if isinstance(routing, str):
-        top = _TOP_K_ROUTING.fullmatch(routing)
-        if top:
-            return int(top.group(1)), 1
-        grouped = _GROUP_ROUTING.fullmatch(routing)
-        if grouped:
-            return (1 if grouped.group(2) == 'top1_abs' else None), int(grouped.group(1))
-    raise ValueError("mp_input_routing must be dense, top<k>_abs, group<G>_dense or group<G>_top1_abs "
-                     f"with positive k or G, got {routing!r}")
 
 
 def mp_input_routing_k(routing):
-    """Winner limit per row (None for dense or dense-within-group routing)."""
-    return _mp_routing_layout(routing)[0]
+    """How many presynaptic components an MP layer keeps under `routing`: None for
+    'dense' (all of them), k for 'top<k>_abs' with k >= 1 ('top1_abs', 'top4_abs').
+    Any other name raises ValueError."""
+    if routing == 'dense':
+        return None
+    match = _TOP_K_ROUTING.fullmatch(routing) if isinstance(routing, str) else None
+    if match is None:
+        raise ValueError("mp_input_routing must be 'dense' or 'top<k>_abs' with k >= 1 "
+                         f"(e.g. 'top1_abs', 'top4_abs'), got {routing!r}")
+    return int(match.group(1))
 
 
 def mp_weight_init_gain(n_input, routing, mode):
-    """Initial MP gain, scalar or per group for unequal dense-within-group widths."""
+    """Multiplier on a freshly initialized MP weight matrix, before training."""
     if mode == 'legacy':
         return 1.0
     if mode != 'active_fanin':
         raise ValueError(f"unknown mp_weight_init_scale {mode!r}")
-    k, groups = _mp_routing_layout(routing)
-    if k is None and groups > 1:
-        if groups > n_input:
-            raise ValueError(f"{groups} MP groups need at least one input and output per group")
-        sizes = _group_sizes(n_input, groups)
-        if sizes[0] != sizes[-1]:
-            return [math.sqrt(n_input / size) for size in sizes]
-        k = sizes[0]
+    k = mp_input_routing_k(routing)
     return 1.0 if k is None else math.sqrt(n_input / min(k, n_input))
-
-
-def mp_input_routing_groups(routing):
-    """Number of input/output groups each MP layer is split into: G for
-    'group<G>_top1_abs', 1 for 'dense' and 'top<k>_abs'. Every MP layer needs at
-    least G inputs and G outputs (_MPGroups checks this when a layer is built)."""
-    return _mp_routing_layout(routing)[1]
 
 
 def _top_abs_indices(x, k):
@@ -1338,7 +1227,6 @@ class _MPInputJacobian(NamedTuple):
     winners: Optional[torch.Tensor]
     normalized: Optional[torch.Tensor]
     rms: Optional[torch.Tensor]
-    groups: Optional[_MPGroups] = None
 
 
 class MultiPlasticNetBase(BaseNetwork):
@@ -1350,7 +1238,6 @@ class MultiPlasticNetBase(BaseNetwork):
 
     # Whole-module checkpoints saved before routing was added use dense inputs.
     mp_input_routing = 'dense'
-    mp_coactivation_beta = 0.
 
     @property
     def resolved_local_bias_modes(self):
@@ -1464,15 +1351,10 @@ class MultiPlasticNetBase(BaseNetwork):
         # Jacobian  J^T g = (g - x_hat * <g, x_hat>/d) / r  (see _mp_input_norm_backward).
         # Routing, applied after the norm: 'dense' keeps x_hat whole, 'top<k>_abs'
         # keeps its k largest-magnitude components at each step (_prepare_mp_input).
-        # 'group<G>_top1_abs' keeps one component per input group and takes the RMS
-        # mean above within each group; it also fixes every MP layer's connectivity
-        # (output group g reads input group g only) at construction.
+        # The name is read at every step, so it can be changed on a built net.
         self.mp_input_routing = net_params.get('mp_input_routing', 'dense')
+        mp_input_routing_k(self.mp_input_routing)   # rejects any other name
         self.mp_weight_init_scale = net_params.get('mp_weight_init_scale', 'legacy')
-        self.mp_coactivation_beta = float(net_params.get('mp_coactivation_beta', 0.))
-        if not math.isfinite(self.mp_coactivation_beta) or self.mp_coactivation_beta < 0:
-            raise ValueError("mp_coactivation_beta must be finite and nonnegative")
-        _, self._input_group_count = _mp_routing_layout(self.mp_input_routing)
         self.mp_input_norm = net_params.get('mp_input_norm', 'none') or 'none'
         if self.mp_input_norm not in ('none', 'rms'):
             raise ValueError("mp_input_norm must be 'none' or 'rms'")
@@ -1500,7 +1382,7 @@ class MultiPlasticNetBase(BaseNetwork):
         gain = mp_weight_init_gain(ml_params['n_input'], self.mp_input_routing,
                                    self.mp_weight_init_scale)
         return MultiPlasticLayer(ml_params, self.output_matrix, verbose=verbose,
-                                 input_groups=self._input_group_count, weight_init_gain=gain)
+                                 weight_init_gain=gain)
 
     def reset_state(self, B=1):
         """ Resets states of all internal layer M matrices """
@@ -1513,11 +1395,10 @@ class MultiPlasticNetBase(BaseNetwork):
     def _mp_norm_active(self):
         return getattr(self, 'mp_input_norm', 'none') != 'none'
 
-    def _mp_input_norm_forward(self, x, layer_idx=None, groups=None):
+    def _mp_input_norm_forward(self, x, layer_idx=None):
         """Normalize one MP layer's presynaptic input for one time step.
 
-        x: (..., d). Returns (x_hat, r). The RMS divisor is shared across a group
-        (broadcast to its coordinates) or the whole input (shape (..., 1)). Returns (x, None) when
+        x: (..., d). Returns (x_hat, r) with r of shape (..., 1), or (x, None) when
         mp_input_norm is 'none' (no copy, so the default path is unchanged) or when
         layer_idx == 0 and mp_input_norm_skip_first is set (layer 0 consumes the raw
         stream; None is omitted only by callers outside the layer loop). The pair
@@ -1526,30 +1407,22 @@ class MultiPlasticNetBase(BaseNetwork):
         and callers keep it per layer (and, for the cross-layer correction, per step)."""
         if not self._mp_norm_active or (layer_idx == 0 and self.mp_input_norm_skip_first):
             return x, None
-        power = x.square()
-        mean = power.mean(dim=-1, keepdim=True) if groups is None else groups.mean(power)
-        r = torch.sqrt(mean + self.mp_input_norm_eps)
+        r = torch.sqrt(x.square().mean(dim=-1, keepdim=True) + self.mp_input_norm_eps)
         return x / r, r
 
     def _prepare_mp_input(self, x, layer_idx):
         """Apply RMS then routing along the last axis (step or full sequence).
         'top<k>_abs' keeps the k largest-magnitude components; an input with k or
-        fewer components is left whole. 'group<G>_top1_abs' keeps the
-        largest-magnitude component of each of the layer's G input groups, with the
-        RMS taken within the group; an input with G or fewer components is left
-        whole. Cache the selected indices for the manual VJP, even on ties and
-        all-zero inputs.
+        fewer components is left whole. Cache the selected indices for the manual
+        VJP, even on ties and all-zero inputs.
         """
-        k, count = _mp_routing_layout(self.mp_input_routing)
-        if count != getattr(self, '_input_group_count', 1):
-            raise ValueError("changing the MP group count requires constructing a new network")
-        groups = self.mp_layers[layer_idx].input_groups if count > 1 else None
-        normalized, rms = self._mp_input_norm_forward(x, layer_idx, groups)
-        if k is not None and x.size(-1) > k * count:
-            winners = groups.winners(normalized) if groups is not None else _top_abs_indices(normalized, k)
-            context = _MPInputJacobian(winners, normalized if rms is not None else None, rms, groups)
+        normalized, rms = self._mp_input_norm_forward(x, layer_idx)
+        k = mp_input_routing_k(self.mp_input_routing)
+        if k is not None and x.size(-1) > k:
+            winners = _top_abs_indices(normalized, k)
+            context = _MPInputJacobian(winners, normalized if rms is not None else None, rms)
             return _keep_winners(normalized, winners), context
-        context = _MPInputJacobian(None, normalized, rms, groups) if rms is not None else None
+        context = _MPInputJacobian(None, normalized, rms) if rms is not None else None
         return normalized, context
 
     def _mp_input_backward(self, grad, context):
@@ -1558,21 +1431,16 @@ class MultiPlasticNetBase(BaseNetwork):
             return grad
         if context.winners is not None:
             grad = _keep_winners(grad, context.winners)
-        return self._mp_input_norm_backward(grad, context.normalized, context.rms, context.groups)
+        return self._mp_input_norm_backward(grad, context.normalized, context.rms)
 
-    def _mp_input_norm_backward(self, g, x_hat, r, groups=None):
+    def _mp_input_norm_backward(self, g, x_hat, r):
         """Transpose-Jacobian of x_hat = x / r applied to a covector g at x_hat:
             J = (I - x_hat x_hatᵀ / d) / r,   Jᵀ g = (g - x_hat * mean_J(g_J x_hat_J)) / r.
-        g, x_hat: (B, d); r: (B, 1). With `groups` (grouped top-1 routing) the norm
-        acts within each input group: r is (B, d) with one value per group, and the
-        mean above runs over the coordinate's own group, d being that group's size.
-        Returns g unchanged when r is None (norm off), so every caller can pass the
-        (x_hat, r) pair it stored without branching."""
+        g, x_hat: (B, d); r: (B, 1). Returns g unchanged when r is None (norm off),
+        so every caller can pass the (x_hat, r) pair it stored without branching."""
         if r is None:
             return g
-        gx = g * x_hat
-        mean = gx.mean(dim=-1, keepdim=True) if groups is None else groups.mean(gx)
-        return (g - x_hat * mean) / r
+        return (g - x_hat * (g * x_hat).mean(dim=-1, keepdim=True)) / r
 
     def _alloc_input_norm_buffers(self):
         """Register the fixed input-standardization buffers (identity init: loc=0,
@@ -2432,8 +2300,7 @@ class DeepMultiPlasticNet(MultiPlasticNetBase):
         
         return output, mpl_activities, db, block_activities, mp_inputs
 
-    def network_step(self, current_input, run_mode='minimal', verbose=False, seq_idx=None,
-                     return_mp_inputs=False):
+    def network_step(self, current_input, run_mode='minimal', verbose=False, seq_idx=None):
         """
         Performs a single batch pass forward for the network. This mostly consists of a forward pass and
         the associated updates to internal states (i.e. the modulations)
@@ -2468,22 +2335,7 @@ class DeepMultiPlasticNet(MultiPlasticNetBase):
             post = block_activities[mpl_idx]
             _ = mp_layer.update_M_matrix(pre, post)
 
-        if return_mp_inputs:
-            return output, mpl_activities, db, mp_inputs
         return output, mpl_activities, db
-
-    def _input_coactivation(self, xs, first, contexts=None, signal_scale=0.):
-        """Average over MP inputs with a producer; optionally return local dR/dh."""
-        count = len(xs) - first
-        signals = [None] * len(xs)
-        total = 0.
-        for n in range(first, len(xs)):
-            value, dx = group_coactivation(xs[n], self.mp_layers[n].input_groups,
-                                           with_gradient=contexts is not None)
-            total = total + value
-            if contexts is not None:
-                signals[n] = self._mp_input_backward(dx, contexts[n][1]) * (signal_scale / count)
-        return total / count, signals
 
     # ─── Learning rules for the single-MP-layer deep net (+ optional input embed) ──
     # Mirrors MultiPlasticNet's rule suite for the architecture
@@ -2548,7 +2400,7 @@ class DeepMultiPlasticNet(MultiPlasticNetBase):
         direct = branch_prime.unsqueeze(-1) * features.unsqueeze(1)
         if layer.mp_type == 'mult':
             # Keep the legacy operation order for multiplicative checkpoints.
-            eligibility = (phi_prime[:, :, None, None] * layer.connected(layer.W)[None, :, :, None]
+            eligibility = (phi_prime[:, :, None, None] * layer.W[None, :, :, None]
                            * ((1.0 + layer.M).unsqueeze(-1) * direct.unsqueeze(1)
                               + x[:, None, :, None] * trace))
         else:
@@ -2730,7 +2582,7 @@ class DeepMultiPlasticNet(MultiPlasticNetBase):
             for n in range(L - 1, 0, -1):
                 delta_n = self._branch_scales[n] * ell_h[n + 1] * phi_p[n]
                 if layerwise:
-                    ell_h[n] = delta_n @ self.mp_layers[n].connected(getattr(self, self._B_inter_names[n]))
+                    ell_h[n] = delta_n @ getattr(self, self._B_inter_names[n])
                 else:
                     ell_h[n] = self.mp_layers[n].backproject_through_modulated_weights_fast(delta_n)
                 # Pull the branch signal back through routing and normalization.
@@ -2749,7 +2601,7 @@ class DeepMultiPlasticNet(MultiPlasticNetBase):
         if need_input_signal:
             delta_0 = self._branch_scales[0] * ell_h[1] * phi_p[0]
             if layerwise:
-                ell_h[0] = delta_0 @ self.mp_layers[0].connected(getattr(self, self._B_inter_names[0]))
+                ell_h[0] = delta_0 @ getattr(self, self._B_inter_names[0])
             else:
                 ell_h[0] = self.mp_layers[0].backproject_through_modulated_weights_fast(delta_0)
             ell_h[0] = self._mp_input_backward(ell_h[0], norm[0][1])
@@ -2932,16 +2784,8 @@ class DeepMultiPlasticNet(MultiPlasticNetBase):
         inputs = self._standardize_input(inputs)   # fixed norm (identity unless on)
         self.reset_state(B=B)
         outs = []
-        first = int(not self._has_trainable_embed())
-        regularize = self.mp_coactivation_beta > 0 and first < len(self.mp_layers)
-        coactivation = 0.
         for t in range(T):
-            if regularize:
-                out, _, _, xs = self.network_step(inputs[:, t, :], seq_idx=t, return_mp_inputs=True)
-                value, _ = self._input_coactivation(xs, first)
-                coactivation = coactivation + value / T
-            else:
-                out, _, _ = self.network_step(inputs[:, t, :], seq_idx=t)
+            out, _, _ = self.network_step(inputs[:, t, :], seq_idx=t)
             outs.append(out)
         outputs = torch.stack(outs, dim=1)
 
@@ -2956,8 +2800,7 @@ class DeepMultiPlasticNet(MultiPlasticNetBase):
         if _cuda:
             torch.cuda.synchronize()
         _t1 = time.perf_counter()
-        objective = loss + self.mp_coactivation_beta * coactivation if regularize else loss
-        grads = torch.autograd.grad(objective, list(params.values()))
+        grads = torch.autograd.grad(loss, list(params.values()))
         if _cuda:
             torch.cuda.synchronize()
         _t2 = time.perf_counter()
@@ -2965,9 +2808,7 @@ class DeepMultiPlasticNet(MultiPlasticNetBase):
         self._bptt_bwd_s = _t2 - _t1
         # autograd.grad returns fresh tensors we own; detach is enough (no clone).
         result = {k: g.detach() for k, g in zip(params, grads)}
-        result['loss'] = objective.detach()
-        if regularize:
-            result.update(task_loss=loss.detach(), coactivation=coactivation.detach())
+        result['loss'] = loss.detach()
         result['outputs'] = outputs.detach() if return_outputs else None
         return result
 
@@ -3101,9 +2942,6 @@ class DeepMultiPlasticNet(MultiPlasticNetBase):
         # need_b_in then decide which key to emit, matching _trainable_params exactly.
         need_W_in, need_b_in = self._embed_grad_flags()
         embed = need_W_in or need_b_in
-        first = int(not embed)
-        regularize = self.mp_coactivation_beta > 0 and first < L
-        coactivation = 0.
         input_mtrace = embed and input_mode == 'diag_mtrace'
         if input_mtrace:
             if self.feedback_mode != 'exact_spatial':
@@ -3236,18 +3074,6 @@ class DeepMultiPlasticNet(MultiPlasticNetBase):
             ell_h = self._same_time_boundary_signals(grad_output, phi_p,
                                                       need_input_signal=embed and not input_mtrace,
                                                       head_errors=head_errors, norm=norm)
-            # Each activity cost trains only the module that produced this stream.
-            # Keep the task signals separate for input traces and cross-layer credit.
-            producer_ell = ell_h
-            if regularize:
-                value, activity_signal = self._input_coactivation(
-                    x_in, first, norm, signal_scale=self.mp_coactivation_beta / T)
-                coactivation = coactivation + value / T
-                producer_ell = list(ell_h)
-                for n in range(max(first, 1), L):
-                    producer_ell[n] = ell_h[n] + activity_signal[n]
-                if embed and not input_mtrace:
-                    producer_ell[0] = ell_h[0] + activity_signal[0]
 
             # 4. Input gradients consume M_{t-1}; the new trace is finalized only
             #    after the first MP layer's write. The ordinary branch is unchanged.
@@ -3261,11 +3087,8 @@ class DeepMultiPlasticNet(MultiPlasticNetBase):
                     phi_p[0], ell_h[1], *eta_lam[0],
                     winners=norm[0][1].winners if norm[0][1] is not None else None)
                 grad_input += grad_t
-                if regularize:
-                    embed_delta = activity_signal[0] * self.act_fn_p(embed_pre)
-                    grad_input += embed_delta.T @ features
             elif embed:
-                ga_seq[t] = producer_ell[0] * self.act_fn_p(embed_pre)
+                ga_seq[t] = ell_h[0] * self.act_fn_p(embed_pre)
                 if need_W_in:
                     u_seq[t] = u_t
 
@@ -3276,7 +3099,7 @@ class DeepMultiPlasticNet(MultiPlasticNetBase):
                 for n, mp in enumerate(layers):
                     eta_n, lam_n = eta_lam[n]
                     grad_W_t, grad_b_t = step_fns[n](
-                        x_in[n], phi_p[n], self._branch_scales[n] * producer_ell[n + 1],
+                        x_in[n], phi_p[n], self._branch_scales[n] * ell_h[n + 1],
                         eta_n, lam_n, um)
                     grad_W[n] += grad_W_t
                     grad_b[n] += grad_b_t
@@ -3288,11 +3111,11 @@ class DeepMultiPlasticNet(MultiPlasticNetBase):
                 # correction (it must read M_{t-2}).
                 cur_E = [None] * L
                 cur_R = [None] * L
-                cur_Weff = [mp.connected(mp.W * (1.0 + mp.M) if mp.mp_type == 'mult'
-                                         else mp.W + mp.M) for mp in layers]
+                cur_Weff = [(mp.W * (1.0 + mp.M) if mp.mp_type == 'mult'
+                             else mp.W + mp.M) for mp in layers]
                 for n, mp in enumerate(layers):
                     E_n, R_n = compute_elig[n](x_in[n], phi_p[n])
-                    branch_signal = self._branch_scales[n] * producer_ell[n + 1]
+                    branch_signal = self._branch_scales[n] * ell_h[n + 1]
                     grad_W[n] += torch.einsum('Bi,BiI->iI', branch_signal, E_n)
                     grad_b[n] += torch.einsum('Bi,Bi->i', branch_signal, R_n)
                     cur_E[n] = E_n
@@ -3377,9 +3200,6 @@ class DeepMultiPlasticNet(MultiPlasticNetBase):
             for k in self._aux_params():
                 result[k] = all_grads[k]
         result['loss'] = loss.detach()
-        if regularize:
-            result.update(task_loss=loss.detach(), coactivation=coactivation.detach())
-            result['loss'] = result['task_loss'] + self.mp_coactivation_beta * result['coactivation']
         result['outputs'] = outputs.detach() if return_outputs and outputs is not None else None
         if n_heads:
             # Per-head task losses (same objective as the main readout, on that
@@ -3408,8 +3228,8 @@ class DeepMultiPlasticNet(MultiPlasticNetBase):
         """Diagonal RFLO eligibility per MP layer + same-time inter-layer learning
         signals + the selected local input rule. Dropping off-synapse plastic
         sensitivities generally approximates even the top layer's eligibility.
-        When each MP row receives at most one active input (global or grouped
-        top-1), uncapped diagonal MP weight eligibility equals row-local.
+        With one-sparse inputs (top1_abs routing, not top<k>_abs with k > 1) and no
+        RFLO gain cap, the diagonal MP weight eligibility equals row-local.
         Cross-layer temporal credit and bias eligibility still follow their
         configured rules."""
         return self._local_sequence_gradients(inputs, labels, masks, 'diag', **kwargs)

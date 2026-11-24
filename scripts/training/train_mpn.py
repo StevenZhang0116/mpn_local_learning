@@ -148,10 +148,10 @@ INPUT_MODE = "match"
 # locality: direct for diagonal RFLO, exact for row-local). local_direct always
 # uses direct and bptt always uses autograd. Default 'exact' (2026-11-20; it was
 # 'exact' until 2026-10, then 'direct', then 'match'): both trace-based rules keep
-# the exact bias trace, so under top-1 routing (top1_abs or group<G>_top1_abs)
-# local_diag_rflo equals local_exact_rowlocal on biases as well as weights. With
-# 'match', diagonal RFLO drops its bias trace (the default of the runs made between
-# 2026-10 and 2026-11-20). The --dfa preset selects direct.
+# the exact bias trace, so under top1_abs routing local_diag_rflo equals
+# local_exact_rowlocal on biases as well as weights. With 'match', diagonal RFLO
+# drops its bias trace (the default of the runs made between 2026-10 and
+# 2026-11-20). The --dfa preset selects direct.
 LOCAL_BIAS_MODE = "exact"
 RFLO_TRACE_RHO = None  # optional cap on the MP-weight diagonal trace recurrence gain
 LAM = None  # optional fixed modulation decay; None retains dt / m_time_scale setup
@@ -214,11 +214,9 @@ ACTIVATION = "tanh"
 # dense). The forward read, the Hebbian write and the eligibility use the routed
 # vector; the residual skip carries the full stream. With top1_abs (and no RFLO
 # gain cap) local_diag_rflo's MP weight eligibility equals local_exact_rowlocal's;
-# group<G>_top1_abs retains that property within each fixed input/output group.
-# Global k > 1 does not have that property. --mp-input-routing on CLI.
+# k > 1 does not have that property. --mp-input-routing on CLI.
 MP_INPUT_ROUTING = "dense"
 MP_WEIGHT_INIT_SCALE = "legacy"
-MP_COACTIVATION_BETA = 0.
 # Identity skip around each MP block: h_{n+1} = h_n + RESIDUAL_SCALE * act(z_n)
 # (dmpn only). A same-time, parameter-free, memoryless op — it stays fully local (the
 # local rules gain the residual's identity Jacobian term in the inter-layer signal;
@@ -439,7 +437,6 @@ def build_params():
         "input_normalize": INPUT_NORMALIZE,  # fixed per-feature input standardization
         "mp_input_routing": MP_INPUT_ROUTING,
         "mp_weight_init_scale": MP_WEIGHT_INIT_SCALE,
-        "mp_coactivation_beta": MP_COACTIVATION_BETA,
         "mp_input_norm": MP_INPUT_NORM,      # per-step RMS norm of each MP layer's input
         "mp_input_norm_eps": MP_INPUT_NORM_EPS,
         "mp_input_norm_skip_first": MP_INPUT_NORM_SKIP_FIRST,  # layer 0 raw, layers 1.. normalized
@@ -603,7 +600,6 @@ def _cfg():
         activation=ACTIVATION,
         mp_input_routing=MP_INPUT_ROUTING,
         mp_weight_init_scale=MP_WEIGHT_INIT_SCALE,
-        mp_coactivation_beta=MP_COACTIVATION_BETA,
         mp_input_norm=MP_INPUT_NORM, mp_input_norm_eps=MP_INPUT_NORM_EPS,
         mp_input_norm_skip_first=MP_INPUT_NORM_SKIP_FIRST,
         mp_residual=_mp_residual(), residual_scale=RESIDUAL_SCALE,
@@ -704,20 +700,13 @@ def parse_arguments(argv=None):
                    default=MP_WEIGHT_INIT_SCALE,
                    help="Scale new MP weights by sqrt(input width / active inputs per row) "
                         "with active_fanin. The default legacy uses the original initialization.")
-    g.add_argument("--mp-coactivation-beta", type=float, default=MP_COACTIVATION_BETA,
-                   help="Weight of the within-group coactivation penalty on learned MP inputs "
-                        "(default: 0). Use group<G>_dense to allow soft competition.")
-    g.add_argument("--mp-input-routing", default=MP_INPUT_ROUTING, metavar="{dense,top<k>_abs,group<G>_top1_abs,group<G>_dense}",
+    g.add_argument("--mp-input-routing", default=MP_INPUT_ROUTING, metavar="{dense,top<k>_abs}",
                    help="presynaptic routing in every MP layer. top<k>_abs (top1_abs, top4_abs, "
                         "...) keeps the k signed largest-magnitude components per sample and time "
                         "step after any RMS norm (lower index on ties) and zeroes the rest; a "
-                        "layer whose input has k or fewer components is left dense. "
-                        "group<G>_top1_abs selects one winner per fixed input/output group "
-                        "(e.g. group8_top1_abs). group<G>_dense keeps all inputs within each "
-                        "group. Each grouped MP row connects only to its own group, "
-                        "and G can be at most the narrowest --hidden width. "
-                        "Both top-1 modes give exact within-layer diagonal weight eligibility "
-                        "with an uncapped trace. Default: %(default)s.")
+                        "layer whose input has k or fewer components is left dense. The residual "
+                        "skip carries the original stream. Only top1_abs makes local_diag_rflo's "
+                        "MP weight eligibility equal local_exact_rowlocal's. Default: %(default)s.")
     g.add_argument("--mp-input-norm", choices=["none", "rms"], default=MP_INPUT_NORM,
                    help="per-step RMS normalization of every MP layer's presynaptic input "
                         "(x_hat = x / sqrt(mean(x^2) + eps), so ||x_hat||^2 equals the fan-in "
@@ -972,25 +961,15 @@ def validate_config(p, args):
                 "use match or an explicit input mode")
     try:
         mpn.mp_input_routing_k(args.mp_input_routing)
-    except ValueError as exc:
-        p.error(f"--mp-input-routing: {exc}")
-    # Every MP layer needs one input and one output per group. With --net dmpn all
-    # of these widths are --hidden widths (the embedding is as wide as the first MP
-    # layer). mpn1's layer reads the raw task input, whose size is only known once
-    # the task is set up, so that side stays with the model's own check.
-    n_groups = mpn.mp_input_routing_groups(args.mp_input_routing)
-    narrowest = min(args.hidden if args.hidden is not None else _hidden_widths())
-    if n_groups > narrowest:
-        p.error(f"--mp-input-routing {args.mp_input_routing} needs at least {n_groups} units "
-                f"in every MP layer (one per group); the narrowest --hidden width is {narrowest}")
+    except ValueError:
+        p.error(f"--mp-input-routing must be dense or top<k>_abs with k >= 1 "
+                f"(e.g. top1_abs, top4_abs), got {args.mp_input_routing!r}")
     if (args.mp_input_norm != 'none' and not args.mp_input_norm_skip_first
             and args.input_mode in ('diag_mtrace', 'paired')):
         p.error(f"--mp-input-norm {args.mp_input_norm} is not supported with --input-mode "
                 f"{args.input_mode}: the diagonal input-column trace assumes each embedding "
                 "row feeds only its own column of the first MP layer's input; add "
                 "--mp-input-norm-skip-first to keep layer 0's input un-normalized")
-    if not np.isfinite(args.mp_coactivation_beta) or args.mp_coactivation_beta < 0:
-        p.error("--mp-coactivation-beta must be finite and nonnegative")
     if not np.isfinite(args.mp_input_norm_eps) or args.mp_input_norm_eps <= 0:
         p.error("--mp-input-norm-eps must be finite and positive")
     if args.mp_input_norm_skip_first:
@@ -1062,7 +1041,7 @@ def main():
     global LR, HEAD_LR_MULT, LR_SCHEDULE, LR_PATIENCE, LR_FACTOR
     global RESIDUAL_SCALE
     global ACTIVATION, MP_INPUT_ROUTING, MP_INPUT_NORM, MP_INPUT_NORM_EPS, MP_INPUT_NORM_SKIP_FIRST
-    global MP_WEIGHT_INIT_SCALE, MP_COACTIVATION_BETA
+    global MP_WEIGHT_INIT_SCALE
     args = _parse_args()
     DFA_PRESET = args.dfa
     NET_TYPE = args.net
@@ -1098,7 +1077,6 @@ def main():
     ACTIVATION = args.activation
     MP_INPUT_ROUTING = args.mp_input_routing
     MP_WEIGHT_INIT_SCALE = args.mp_weight_init_scale
-    MP_COACTIVATION_BETA = args.mp_coactivation_beta
     MP_INPUT_NORM = args.mp_input_norm
     MP_INPUT_NORM_EPS = args.mp_input_norm_eps
     MP_INPUT_NORM_SKIP_FIRST = args.mp_input_norm_skip_first

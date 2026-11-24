@@ -160,7 +160,6 @@ class RunConfig:
     activation: str = "tanh"
     mp_input_routing: str = "dense"
     mp_weight_init_scale: str = "legacy"
-    mp_coactivation_beta: float = 0.
 
 
 # ─── Path helpers (read the passed cfg, i.e. the caller's live globals) ───────
@@ -178,8 +177,6 @@ def param_tag(cfg):
         tag += f"_routing-{cfg.mp_input_routing}"
     if getattr(cfg, "mp_weight_init_scale", "legacy") != "legacy":
         tag += f"_winit-{cfg.mp_weight_init_scale}"
-    if getattr(cfg, "mp_coactivation_beta", 0.):
-        tag += f"_coact-{cfg.mp_coactivation_beta:g}"
     if getattr(cfg, "mp_input_norm", "none") != "none":
         tag += f"_mpnorm-{cfg.mp_input_norm}"
         if getattr(cfg, "mp_input_norm_skip_first", False):
@@ -325,7 +322,7 @@ def bptt_reference_grads(net, inputs, labels, mask, loss_kw):
                     delattr(net, attr)
             else:
                 setattr(net, attr, saved)
-    return {k: v for k, v in ref.items() if k not in ("loss", "outputs", "task_loss", "coactivation")}
+    return {k: v for k, v in ref.items() if k not in ("loss", "outputs")}
 
 
 # ─── Training pieces ──────────────────────────────────────────────────────────
@@ -696,9 +693,7 @@ def run_seed(cfg, seed, record_steps):
                     step_query_acc[rule] = query_accuracy(v_out, v_labels, v_inputs)
                     for kind, acc in step_query_acc[rule].items():
                         curves[rule].setdefault(f"valid_{kind}", []).append(acc)
-                train_loss, valid_loss = float(grads.get("task_loss", grads["loss"])), float(v_loss)
-                if "coactivation" in grads:
-                    curves[rule].setdefault("train_coactivation", []).append(float(grads["coactivation"]))
+                train_loss, valid_loss = float(grads["loss"]), float(v_loss)
                 # curves hold the PLOTTED metric (accuracy or loss); the console
                 # log below always shows both. lr is the current (post-scheduler) lr.
                 if cfg.metric == "loss":
@@ -757,8 +752,6 @@ def run_seed(cfg, seed, record_steps):
                 if r in step_query_acc:
                     by_query = "  ".join(f"{k}={v:.3f}" for k, v in step_query_acc[r].items())
                     print(f"    {' ' * 6}  {'':<{label_w}}   validation  {by_query}")
-                if "train_coactivation" in curves[r]:
-                    print(f"    {' ' * 6}  {'':<{label_w}}   train coactivation={curves[r]['train_coactivation'][-1]:.4f}")
                 rates_txt = "  ".join(f"{name}={rate:.2e}" for name, rate in step_rates[r].items())
                 print(f"    {' ' * 6}  {'':<{label_w}}   lr(next)  {rates_txt}")
                 # Local readout heads: one indented sub-line per rule that has them
@@ -927,7 +920,6 @@ def save_plot_data(cfg, record_steps, runs, agg, path=None,
         "activation": getattr(cfg, "activation", "tanh"),
         "mp_input_routing": getattr(cfg, "mp_input_routing", "dense"),
         "mp_weight_init_scale": getattr(cfg, "mp_weight_init_scale", "legacy"),
-        "mp_coactivation_beta": getattr(cfg, "mp_coactivation_beta", 0.),
         "mp_input_norm": getattr(cfg, "mp_input_norm", "none"),
         "mp_input_norm_skip_first": getattr(cfg, "mp_input_norm_skip_first", False),
         "mp_input_norm_eps": getattr(cfg, "mp_input_norm_eps", 1e-5),
@@ -1062,7 +1054,6 @@ def save_config(cfg, path=None):
             if net_params["net_type"] == "dmpn" and net_params.get("input_layer_add", False):
                 widths[0] = net_params.get("linear_embed", 128)
             record["mp_weight_init_scale"] = mode
-            record["mp_coactivation_beta"] = net_params.get("mp_coactivation_beta", 0.)
             record["mp_weight_init_gains"] = [mp_weight_init_gain(w, routing, mode) for w in widths]
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "w") as fh:

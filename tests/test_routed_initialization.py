@@ -26,7 +26,7 @@ class TestRoutedInitialization(unittest.TestCase):
             widths = [7] if single else [5, 4]
             cls = mpn.MultiPlasticNet if single else mpn.DeepMultiPlasticNet
             for routing, k in [('dense', None), ('top20_abs', 20), ('top3_abs', 3),
-                               ('top1_abs', 1), ('group2_top1_abs', 1)]:
+                               ('top1_abs', 1)]:
                 with self.subTest(single=single, routing=routing):
                     params = dict(n_neurons=[7, 4, 2] if single else [7, 4, 3, 2],
                                   output_matrix='', ml_params=_ml_params(), dt=40,
@@ -54,7 +54,7 @@ class TestRoutedInitialization(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp, patch.multiple(
             train_mpn, NET_TYPE='dmpn', RULESET='twohop_K3_d1', N_HIDDEN=[4, 6, 4],
             BATCH=2, N_DATASETS=2, N_RUNS=2, SEED=1, LOG_EVERY=1, LOG_GRAD_ALIGN=False,
-            MP_INPUT_ROUTING='group2_top1_abs', MP_WEIGHT_INIT_SCALE='active_fanin',
+            MP_INPUT_ROUTING='top1_abs', MP_WEIGHT_INIT_SCALE='active_fanin',
             FIG_DIR=temp, CKPT_DIR=temp, SAVE_NETS=True, RULES_TO_RUN=rules,
             DEVICE=torch.device('cpu'),
         ):
