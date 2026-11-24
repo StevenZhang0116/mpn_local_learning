@@ -512,6 +512,15 @@ def run_seed(cfg, seed, record_steps):
     # One base net → deepcopy so every rule starts from the SAME weights.
     base = cfg.net_factory(net_params, seed == cfg.seed).to(cfg.device).to(cfg.dtype)
 
+    # Use the fixed trial length when the task declares one. A padded batch from
+    # a variable-length task need not describe the rest of the experiment.
+    if seed == cfg.seed and getattr(base, "mp_input_routing", None) == "cyclic_top1":
+        trial_length = getattr(task, "seq_len", task_params.get("seq_len"))
+        widths = [layer.n_input for layer in base.mp_layers]
+        if trial_length is not None and trial_length <= min(widths):
+            print(f"Warning: cyclic_top1 trial length {trial_length}, MP input widths {widths}. "
+                  "No layer revisits a written column before the trial ends.")
+
     # Fixed input standardization: estimate per-feature input mean/std from a task
     # sample ONCE and freeze them into the base net BEFORE the deepcopy, so every
     # rule inherits the SAME frozen statistics (they must not differ across rules).

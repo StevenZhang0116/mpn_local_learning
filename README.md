@@ -93,10 +93,20 @@ value after any RMS normalization. Every trial starts at step zero in training
 and evaluation. For width 4, the first layer visits 0, 1, 2, 3, 0 and the
 second visits 1, 2, 3, 0, 1. When driving a net one step at a time, pass the
 trial-relative `seq_idx=t` to `forward` or `network_step`. A layer first
-revisits a written column after `input_width` steps. If the trial length is
-at most that width, the layer cannot read a Hebbian write from earlier in the trial.
+revisits a written column after `input_width` steps. Use the known revisit time
+to test whether a lower layer receives credit for a write into an upper layer.
 
-Both `top1_abs` and `cyclic_top1` provide controls for temporal credit assignment. Starting
+If every MP layer has at least as many input channels as there are trial steps,
+the entire stack serves as a zero-memory control. For example, `--task twohop_K8_d15 --hidden 128 128`
+has 32 steps and two MP input widths of 128. With `cyclic_top1`, the final
+query cannot depend on either table written earlier in the trial. Expected
+one-hop and two-hop accuracies on fresh trials are both 1/8 (12.5%).
+Training prints the trial length and actual MP input widths once when a
+fixed-length task satisfies this condition. Even when columns are revisited,
+the final query may still miss the pairings it needs. For two-hop performance
+comparisons, use `dense` or `top1_abs` with a BPTT baseline for each routing.
+
+Both `top1_abs` and `cyclic_top1` retain at most one input per layer and step. Starting
 from zero sensitivity, a Hebbian write can update only the winning diagonal
 entry of each row's weight trace. With the RFLO gain cap disabled (default),
 `local_diag_rflo` therefore gives the same **within-layer MP weight eligibility**
