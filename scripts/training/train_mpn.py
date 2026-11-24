@@ -148,10 +148,10 @@ INPUT_MODE = "match"
 # locality: direct for diagonal RFLO, exact for row-local). local_direct always
 # uses direct and bptt always uses autograd. Default 'exact' (2026-11-20; it was
 # 'exact' until 2026-10, then 'direct', then 'match'): both trace-based rules keep
-# the exact bias trace, so under top1_abs routing local_diag_rflo equals
-# local_exact_rowlocal on biases as well as weights. With 'match', diagonal RFLO
-# drops its bias trace (the default of the runs made between 2026-10 and
-# 2026-11-20). The --dfa preset selects direct.
+# the exact bias trace, so under top1_abs routing (and no RFLO gain cap)
+# local_diag_rflo equals local_exact_rowlocal on biases as well as weights. With
+# 'match', diagonal RFLO drops its bias trace (the default of the runs made between
+# 2026-10 and 2026-11-20). The --dfa preset selects direct.
 LOCAL_BIAS_MODE = "exact"
 RFLO_TRACE_RHO = None  # optional cap on the MP-weight diagonal trace recurrence gain
 LAM = None  # optional fixed modulation decay; None retains dt / m_time_scale setup
@@ -706,7 +706,9 @@ def parse_arguments(argv=None):
                         "step after any RMS norm (lower index on ties) and zeroes the rest; a "
                         "layer whose input has k or fewer components is left dense. The residual "
                         "skip carries the original stream. Only top1_abs makes local_diag_rflo's "
-                        "MP weight eligibility equal local_exact_rowlocal's. Default: %(default)s.")
+                        "MP weight eligibility equal local_exact_rowlocal's, and only with the "
+                        "RFLO trace-gain cap off (--rflo-trace-rho unset, the default): wherever "
+                        "the cap takes effect the two differ. Default: %(default)s.")
     g.add_argument("--mp-input-norm", choices=["none", "rms"], default=MP_INPUT_NORM,
                    help="per-step RMS normalization of every MP layer's presynaptic input "
                         "(x_hat = x / sqrt(mean(x^2) + eps), so ||x_hat||^2 equals the fan-in "
