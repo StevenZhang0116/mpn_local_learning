@@ -199,7 +199,7 @@ class TraceRecorder:
                 # caps (and the trace-free hebb_pre path) report zero.
                 row["trace_gain_clipped_fraction"] = 0.0
                 if this.rflo_trace_rho is not None and trace is not None:
-                    k = this._assoc * eta[None] * phi_prime[..., None] * x[:, None, :].square()
+                    k = this._assoc * eta[None] * phi_prime[..., None] * mpn.mp_row_inputs(x.square())
                     raw_gain = lam[None] + k * this._modulation_read_weight()[None]
                     row["trace_gain_clipped_fraction"] = (
                         raw_gain.abs() > this.rflo_trace_rho).double().mean().item()

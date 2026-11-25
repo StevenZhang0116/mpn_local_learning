@@ -116,7 +116,7 @@ def record_diag(net, x, y, mask, **loss_kw):
         orig_step, orig_sel = layer._local_step_diag, layer.step_fn_for
 
         def spy(xx, phi_prime, ell, eta, lam, update_mask=None, _o=orig_step, _l=layer, _n=n):
-            k = _l._assoc * eta.unsqueeze(0) * phi_prime.unsqueeze(-1) * xx.square().unsqueeze(1)
+            k = _l._assoc * eta.unsqueeze(0) * phi_prime.unsqueeze(-1) * mpn.mp_row_inputs(xx.square())
             w_read = _l._modulation_read_weight() if hasattr(_l, "_modulation_read_weight") else _l.W
             kw = k * w_read.unsqueeze(0)                          # (B, i, I)
             g_diag = lam.unsqueeze(0) + kw

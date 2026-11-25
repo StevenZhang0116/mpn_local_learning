@@ -106,7 +106,29 @@ fixed-length task satisfies this condition. Even when columns are revisited,
 the final query may still miss the pairings it needs. For two-hop performance
 comparisons, use `dense` or `top1_abs` with a BPTT baseline for each routing.
 
-Both `top1_abs` and `cyclic_top1` retain at most one input per layer and step. Starting
+With `--mp-input-routing row_top1_abs`, each postsynaptic neuron picks its own
+input channel. Row `i` selects the largest `gain[i,j] * abs(x[j])` after any RMS
+normalization (lowest index on ties). Gains are sampled once from a uniform
+distribution on [0.5, 1.5), stored in checkpoints, and used only for selection.
+The MP read, Hebbian write and eligibility use the **signed input value** itself.
+All rows can access every channel. With all gains set to one this gives
+`top1_abs`. Larger-magnitude inputs can still dominate across rows.
+
+To see whether rows diversify, collect the routed MP inputs with `track_states`
+(single layer: `input`; deep: `mp_input<layer name>`). Each step has shape
+`[batch, post, pre]`. On nonblank sample-steps count how many different channels
+the rows read. Across those steps tally each row's winning channels and report
+the fraction going to its most frequent winner. For a short evaluation batch:
+
+```python
+used = torch.stack(routed_steps, dim=1).ne(0)  # [batch, time, post, pre]
+coverage = used.any(dim=2).sum(-1)
+mean_channels = coverage[coverage > 0].float().mean()
+counts = used.sum(dim=(0, 1))                  # [post, pre]
+favorite_share = counts.amax(-1) / counts.sum(-1)  # NaN for an inactive row
+```
+
+All three top-1 modes retain at most one input **per row** and step. Starting
 from zero sensitivity, a Hebbian write can update only the winning diagonal
 entry of each row's weight trace. With the RFLO gain cap disabled (default),
 `local_diag_rflo` therefore gives the same **within-layer MP weight eligibility**
@@ -125,7 +147,7 @@ The default `--mp-weight-init-scale legacy` uses the original MP weight
 initialization. With `--mp-weight-init-scale active_fanin`, each MP layer
 multiplies its initial weights by `sqrt(input_width / active_inputs_per_row)`.
 Dense routing has gain 1. `top<k>_abs` uses `min(k, input_width)` active inputs
-per row. Both top-1 modes have a gain of about 11.31 at width 128. The option applies
+per row. All top-1 modes have a gain of about 11.31 at width 128. The option applies
 once, independently of RMS normalization. The run's JSON config records the gains
 in MP layer order as `mp_weight_init_gains`.
 

@@ -25,6 +25,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 import _bootstrap
+import mpn
 import diagnose_gradients as dg
 from train_common import _json_safe
 
@@ -111,7 +112,7 @@ class ScalingRecorder(dg.TraceRecorder):
                 base = 1 + this.M
                 trace = getattr(this, "A", None)
                 wa = torch.zeros_like(base) if trace is None else this.W[None]*trace
-                pre = (ell*phi_prime)[..., None]*x[:, None, :]
+                pre = (ell*phi_prime)[..., None]*mpn.mp_row_inputs(x)
                 u, v = (pre*base).double(), (pre*(base+wa)).double()
                 self.direct_steps.append(u.sum(0).cpu())
                 self.rflo_steps.append(v.sum(0).cpu())
