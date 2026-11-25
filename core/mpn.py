@@ -1192,19 +1192,20 @@ class MultiPlasticLayer(BaseNetworkFunctions):
         return pre_act, db
 
 _TOP_K_ROUTING = re.compile(r"top([1-9]\d*)_abs")
+_ROW_TOP1_ROUTINGS = ('row_top1_abs', 'fixed_random_top1')
 
 
 def mp_input_routing_k(routing):
     """How many presynaptic components an MP layer keeps under `routing`: None for
-    'dense' (all of them), one for 'cyclic_top1' or 'row_top1_abs', or k for 'top<k>_abs'.
+    'dense' (all of them), one for cyclic or per-row top-1, or k for 'top<k>_abs'.
     Any other name raises ValueError."""
     if routing == 'dense':
         return None
-    if routing in ('cyclic_top1', 'row_top1_abs'):
+    if routing == 'cyclic_top1' or routing in _ROW_TOP1_ROUTINGS:
         return 1
     match = _TOP_K_ROUTING.fullmatch(routing) if isinstance(routing, str) else None
     if match is None:
-        raise ValueError("mp_input_routing must be 'dense', 'cyclic_top1', 'row_top1_abs' or 'top<k>_abs' with k >= 1 "
+        raise ValueError("mp_input_routing must be 'dense', 'cyclic_top1', 'row_top1_abs', 'fixed_random_top1' or 'top<k>_abs' with k >= 1 "
                          f"(e.g. 'top1_abs', 'top4_abs'), got {routing!r}")
     return int(match.group(1))
 
@@ -1380,7 +1381,7 @@ class MultiPlasticNetBase(BaseNetwork):
         # Jacobian  J^T g = (g - x_hat * <g, x_hat>/d) / r  (see _mp_input_norm_backward).
         # Routing, applied after the norm: 'dense' keeps x_hat whole, 'top<k>_abs'
         # keeps its k largest-magnitude components, and 'cyclic_top1' selects by time and layer.
-        # Per-row routing also needs the preference buffer allocated in _build_mp_layer.
+        # Per-row routing uses layer-specific buffers allocated in _build_mp_layer.
         self.mp_input_routing = net_params.get('mp_input_routing', 'dense')
         mp_input_routing_k(self.mp_input_routing)   # rejects any other name
         self.mp_weight_init_scale = net_params.get('mp_weight_init_scale', 'legacy')
@@ -1414,6 +1415,12 @@ class MultiPlasticNetBase(BaseNetwork):
                                   weight_init_gain=gain)
         if self.mp_input_routing == 'row_top1_abs':
             layer.register_buffer('routing_gain', torch.empty_like(layer.W).uniform_(0.5, 1.5))
+        elif self.mp_input_routing == 'fixed_random_top1':
+            # Assign channels evenly (counts differ by at most one), then shuffle
+            # which rows receive them. Equal widths give a random permutation.
+            inputs = torch.randperm(layer.n_input, device=layer.W.device)
+            slots = torch.randperm(layer.n_output, device=layer.W.device) % layer.n_input
+            layer.register_buffer('routing_index', inputs[slots])
         return layer
 
     def reset_state(self, B=1):
@@ -1446,18 +1453,21 @@ class MultiPlasticNetBase(BaseNetwork):
         """Apply RMS then routing along the last axis (step or full sequence).
         'top<k>_abs' keeps the k largest-magnitude components; an input with k or
         fewer components is left whole. 'cyclic_top1' reads (time + layer) % width.
-        'row_top1_abs' adds a postsynaptic axis before the input axis. Cache indices
+        Per-row top-1 adds a postsynaptic axis before the input axis. Cache indices
         for the manual VJP, even on ties and all-zero inputs.
         """
         normalized, rms = self._mp_input_norm_forward(x, layer_idx)
         k = mp_input_routing_k(self.mp_input_routing)
-        if self.mp_input_routing == 'row_top1_abs':
-            # Each row scores every channel but reads the original signed value.
-            gains = getattr(self.mp_layers[layer_idx], 'routing_gain', None)
-            if gains is None:
-                raise ValueError("construct the network with row_top1_abs to initialize its fixed gains")
-            rows = normalized.unsqueeze(-2).expand(*normalized.shape[:-1], *gains.shape)
-            winners = (normalized.abs().unsqueeze(-2) * gains).argmax(-1, keepdim=True)
+        if self.mp_input_routing in _ROW_TOP1_ROUTINGS:
+            layer = self.mp_layers[layer_idx]
+            if self.mp_input_routing == 'fixed_random_top1':
+                winners = layer.routing_index[:, None].expand(*normalized.shape[:-1], -1, -1)
+            else:
+                gains = getattr(layer, 'routing_gain', None)
+                if gains is None:
+                    raise ValueError("construct the network with row_top1_abs to initialize its fixed gains")
+                winners = (normalized.abs().unsqueeze(-2) * gains).argmax(-1, keepdim=True)
+            rows = normalized.unsqueeze(-2).expand(*normalized.shape[:-1], layer.n_output, layer.n_input)
             context = _MPInputJacobian(winners, normalized if rms is not None else None, rms)
             return _keep_winners(rows, winners), context
         if k is not None and x.size(-1) > k:
@@ -1476,7 +1486,7 @@ class MultiPlasticNetBase(BaseNetwork):
             return grad
         if context.winners is not None:
             grad = _keep_winners(grad, context.winners)
-            if self.mp_input_routing == 'row_top1_abs':
+            if self.mp_input_routing in _ROW_TOP1_ROUTINGS:
                 grad = grad.sum(-2)  # sum row contributions after masking each row
         return self._mp_input_norm_backward(grad, context.normalized, context.rms)
 
@@ -1643,7 +1653,7 @@ class MultiPlasticNet(MultiPlasticNetBase):
 
     def _mp_input_steps(self, inputs):
         """Route one trial batch, streaming row masks to bound temporary storage."""
-        if self.mp_input_routing == 'row_top1_abs':
+        if self.mp_input_routing in _ROW_TOP1_ROUTINGS:
             return (self._prepare_mp_input(x, 0)[0] for x in inputs.unbind(1))
         prepared, _ = self._prepare_mp_input(inputs, layer_idx=0)
         return prepared.transpose(0, 1).contiguous()
@@ -2545,7 +2555,7 @@ class DeepMultiPlasticNet(MultiPlasticNetBase):
     def _mp_backproject(self, n, delta, context, weights=None):
         """Keep each row's contribution until its routing mask has been applied."""
         layer = self.mp_layers[n]
-        if self.mp_input_routing == 'row_top1_abs':
+        if self.mp_input_routing in _ROW_TOP1_ROUTINGS:
             if weights is None:
                 weights = layer.get_modulated_weights()
             grad = delta.unsqueeze(-1) * weights

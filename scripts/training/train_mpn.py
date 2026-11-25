@@ -210,7 +210,8 @@ ACTIVATIONS = ("tanh", "relu", "softplus", "sigmoid", "linear")
 ACTIVATION = "tanh"
 # Presynaptic routing in every MP layer, after any per-layer RMS norm: "dense" (all
 # components), "top<k>_abs" (largest magnitudes), "cyclic_top1" (indexed by trial
-# step and layer), or "row_top1_abs" (one winner per neuron with fixed preferences).
+# step and layer), "row_top1_abs" (per-neuron winner with fixed preferences), or
+# "fixed_random_top1" (one permanent input per neuron, balanced across inputs).
 # The forward read, Hebbian write and eligibility use the routed input, and the
 # residual skip carries the full stream. With a top-1 mode (and no RFLO
 # gain cap) local_diag_rflo's MP weight eligibility equals local_exact_rowlocal's;
@@ -698,7 +699,7 @@ def parse_arguments(argv=None):
                    default=MP_WEIGHT_INIT_SCALE,
                    help="Scale new MP weights by sqrt(input width / active inputs per row) "
                         "with active_fanin. The default legacy uses the original initialization.")
-    g.add_argument("--mp-input-routing", default=MP_INPUT_ROUTING, metavar="{dense,top<k>_abs,cyclic_top1,row_top1_abs}",
+    g.add_argument("--mp-input-routing", default=MP_INPUT_ROUTING, metavar="{dense,top<k>_abs,cyclic_top1,row_top1_abs,fixed_random_top1}",
                    help="presynaptic routing in every MP layer. top<k>_abs (top1_abs, top4_abs, "
                         "...) keeps the k signed largest-magnitude components per sample and time "
                         "step after any RMS norm (lower index on ties) and zeroes the rest; a "
@@ -706,7 +707,9 @@ def parse_arguments(argv=None):
                         "keeps channel (trial step + MP layer index) modulo input width, both "
                         "indices starting at zero. The residual skip carries the original stream. "
                         "row_top1_abs selects the largest gain * abs(input) separately per neuron "
-                        "using fixed positive gains. Top-1 modes give exact within-layer diagonal MP weight eligibility "
+                        "using fixed positive gains. fixed_random_top1 assigns one permanent input per "
+                        "neuron at initialization, a random permutation for equal widths. "
+                        "Top-1 modes give exact within-layer diagonal MP weight eligibility "
                         "with the RFLO trace-gain cap off (--rflo-trace-rho unset). Default: %(default)s.")
     g.add_argument("--mp-input-norm", choices=["none", "rms"], default=MP_INPUT_NORM,
                    help="per-step RMS normalization of every MP layer's presynaptic input "

@@ -128,7 +128,18 @@ counts = used.sum(dim=(0, 1))                  # [post, pre]
 favorite_share = counts.amax(-1) / counts.sum(-1)  # NaN for an inactive row
 ```
 
-All three top-1 modes retain at most one input **per row** and step. Starting
+With `--mp-input-routing fixed_random_top1`, each MP layer samples one
+presynaptic channel per postsynaptic neuron at initialization. Equal input and
+output widths give a random permutation. A narrower layer samples distinct
+inputs; in a wider layer the number of rows assigned to each input differs by
+at most one. Each layer saves its own assignment in the checkpoint and reuses
+it at every time step, across batches, and during evaluation. Each row reads
+the signed value of its assigned channel after optional RMS normalization and
+writes to the same plastic synapse. For example, in a 128-by-128 layer every
+channel has one reader, even if its current activity is zero. Stacking these
+permutations gives the MP branches one fixed input per neuron at every depth.
+
+All top-1 modes retain at most one input **per row** and step. Starting
 from zero sensitivity, a Hebbian write can update only the winning diagonal
 entry of each row's weight trace. With the RFLO gain cap disabled (default),
 `local_diag_rflo` therefore gives the same **within-layer MP weight eligibility**
