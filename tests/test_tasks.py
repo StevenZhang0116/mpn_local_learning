@@ -23,8 +23,8 @@ local rule on a two-MP-layer net, the RNN and the GRU). The nonlinear-system
 tasks (wh_mid / wh_out) are checked against the two recurrences by hand and
 against an independent convolution, for causality, for the pairing of the two
 variants, and for the linear (FIR) baseline that accuracy() is measured against.
-The illustration scripts (scripts/tasks/illustrations) are checked for the
-examples they draw and for writing their figures.
+The two-hop and nonlinear-system illustration scripts (scripts/tasks/illustrations)
+are checked for the examples they draw and for writing their figures.
 
 Run from this directory (mpn_local_learning/tests):  python test_tasks.py
 """
