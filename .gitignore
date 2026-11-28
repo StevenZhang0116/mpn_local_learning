@@ -11,12 +11,16 @@ checkpoints/
 # Saved figures and their underlying plot data (.npz)
 figure/
 
+# Earlier contents of figure/, set aside by utils/move_figures.py
+temp_figure/
+
 # Saved analysis figures and metrics
 /notebooks/visualize_trained_networks/
 /notebooks/compare_mpn_rnn_performance/
 /notebooks/diagnose_gradients/
 /notebooks/verify_rflo_scaling/
 /notebooks/rflo_trace_gain/
+/scripts/analysis/embedding_credit_paths/
 
 # Timestamped console output
 log/

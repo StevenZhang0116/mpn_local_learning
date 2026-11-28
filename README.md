@@ -39,14 +39,18 @@ Readout gradients are always exact. `--mp-type mult` (default) uses
   MNIST), `adding_tasks.py`, `associative_recall_tasks.py` and
   `nonlinear_system_tasks.py`; `illustrations/` holds the scripts that draw a task
   and the figures they write.
+- `scripts/analysis/` — analyses that train: `embedding_credit_paths.py` (which
+  Hebbian writes must carry credit to the input embedding).
 - `notebooks/` — standalone analysis scripts (trained-network figures, gradient and
   trace diagnostics, MPN-vs-RNN curves).
 - `tests/` — rule-correctness and integration tests; see [tests/README.md](tests/README.md).
 - `docs/` — the detailed documentation indexed below.
 - `clean.py` — deletes stale outputs (dry run by default).
 - `requirements.txt` — the packages the code imports.
+- `utils/` — `move_figures.py` (moves the contents of `figure/` to `temp_figure/`) and a
+  wrapper for `clean.py`.
 - Outputs (git-ignored): `figure/` (figures and the `.npz` plot data behind them),
-  `checkpoints/`, `log/`.
+  `checkpoints/`, `log/`, and `temp_figure/` (earlier contents of `figure/`).
 
 ## Usage
 
@@ -185,4 +189,4 @@ python scripts/training/train_mpn.py --net dmpn --task wh_mid --hidden 16 16 \
 | `--mp-type`, modulation bounds, `--lam`, `--eta`, `--rflo-trace-rho`, `--residual-scale` | [docs/plasticity_settings.md](docs/plasticity_settings.md) |
 | Additive MPN equations and tests | [docs/additive_mpn.md](docs/additive_mpn.md) |
 | `--mp-input-norm rms`: equations, trace-gain measurements | [docs/mp_input_norm.md](docs/mp_input_norm.md) |
-| Analysis and diagnostic scripts in `notebooks/` | [docs/analysis_scripts.md](docs/analysis_scripts.md) |
+| Analysis and diagnostic scripts in `notebooks/` and `scripts/analysis/` | [docs/analysis_scripts.md](docs/analysis_scripts.md) |

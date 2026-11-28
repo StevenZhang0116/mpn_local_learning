@@ -240,3 +240,40 @@ Validate all figure-saving workflows with small temporary fixtures:
 ```bash
 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python -m unittest discover -s tests -p test_analysis_scripts.py -v
 ```
+
+## Which Hebbian writes credit the embedding
+
+```bash
+python scripts/analysis/embedding_credit_paths.py                        # none, m1, m2, all
+python scripts/analysis/embedding_credit_paths.py --paths m1_pre m1_post --steps 6000
+```
+
+This one trains. The MP layers and the readout learn by the local rules exactly as in
+`train_mpn.py`; only the embedding's gradient is replaced. It is taken by autograd
+through the unrolled network, with each factor of each MP layer's Hebbian write
+`M <- lam*M + eta*post*pre^T` either kept in the graph or detached. `--paths` lists
+the conditions to train:
+
+| Condition | Writes kept in the embedding's graph |
+|---|---|
+| `none` | none: the same-time three-factor rule, as under `--input-mode match` |
+| `all` | all: the BPTT embedding gradient, as under `--input-mode exact` |
+| `m1`, `m2` | both factors of that MP layer's write (layers are counted from 1) |
+| `m1_pre`, `m2_post` | one factor of one layer's write |
+| `m1+m2_pre` | `+` joins any of the above |
+
+Every other argument goes to `train_mpn.py` and overrides the reference setting at
+the top of the script (`twohop_K8_d15`, two MP layers of 128, no residual,
+`--eta 0.3 --lam 0.99`, rules `local_direct local_diag_rflo`, 4000 steps, seed 0);
+`--input-mode` is ignored. A `bptt` entry in `--rules` is left untouched. Each
+condition starts from the same weights and sees the same batches as a `train_mpn.py`
+run with that seed, so `none` and `all` repeat the rows a `match` and an `exact` run
+log, and the conditions in between can be compared with saved runs. Before training,
+one batch checks both ends: `all` against BPTT's embedding gradient and `none`
+against the local pass's own. The second identity needs the `exact_spatial` global
+signal; `--no-check` skips the check.
+
+Outputs go to `scripts/analysis/embedding_credit_paths/` (`--output-dir` overrides
+it): the console log, an `.npz` with every curve per condition, rule and seed, and a
+figure with one panel per query kind and rule. The reference setting needs a GPU; on
+a V100 one step for the two local rules takes about 0.35 s.

@@ -269,6 +269,11 @@ output remains visible in the terminal. No extra flag is needed; importing
 Dry run by default; `python clean.py --run` deletes, `--keep '<glob>'` spares matching
 entries, positional names limit it to some folders. `utils/clean.py` forwards to it.
 
+`python utils/move_figures.py` sets the current contents of `figure/` aside instead of
+deleting them: it moves every entry into `temp_figure/` (git-ignored) and leaves
+`figure/` empty. Nothing is overwritten; when a name already exists in `temp_figure/`
+nothing is moved. `clean.py` does not touch `temp_figure/`.
+
 ## Adding a task
 
 To add a new task, implement a `Task` under `scripts/tasks/` (`init_params` / `valid_batch` /
