@@ -37,7 +37,7 @@ python scripts/training/train_mpn.py --task seqmnist --hidden 128 128 --seed 7 -
 
 ## Head learning rate and LR schedule
 
-Auxiliary readouts can use a separate Adam learning rate without changing the
+Auxiliary readouts can use a separate learning rate without changing the
 local loss, learning signal, eligibility rule, or forward network:
 
 ```bash

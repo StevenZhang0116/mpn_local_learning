@@ -48,13 +48,26 @@ Use `--modulation-mode none` for unbounded writes,
 writes. The bound/scale must be finite and positive. Smooth writes apply the
 update mask after the nonlinearity; hard clipping retains the existing order.
 Local traces and cross-layer corrections include the selected write derivative
-and frozen-state mask. Set `REG_LAMBDA=1e-4` for L2 weight regularization.
-Adam applies coupled weight decay to
-trainable weight matrices only, with penalty `(REG_LAMBDA / 2) * sum(W**2)`;
-biases and activities are not regularized. Decay is applied after task-gradient
+and frozen-state mask.
+
+`--weight-decay 1e-4` (the module constant `REG_LAMBDA`) regularizes the trainable
+weight matrices; biases and activities are never regularized. `--optimizer` chooses
+how the coefficient is applied:
+
+| `--optimizer` | Weight decay | Default coefficient |
+|---|---|---|
+| `adam` (default) | coupled L2: the penalty `(REG_LAMBDA / 2) * sum(W**2)` is added to the gradient, which Adam then rescales like any gradient | 0 |
+| `adamw` | decoupled: `W <- W - lr * REG_LAMBDA * W` at every step, outside Adam's rescaling | 0.01, PyTorch's AdamW default |
+
+With a coefficient of 0 the two make the same update, so `--optimizer adamw
+--weight-decay 0` repeats an `adam` run. The choice applies to every learning rule.
+Under AdamW the decay uses each parameter group's current learning rate: auxiliary
+heads decay at `--head-lr-mult` times the base rate, and the plateau schedule lowers
+the decay together with the rate. Decay is applied after task-gradient
 clipping; logged losses, scheduling, and alignment remain task-only. The config
 JSON and checkpoints store modulation bounds/activation/scale in
-`net_params.ml_params` and regularization in `train_params.reg_lambda`.
+`net_params.ml_params`, regularization in `train_params.reg_lambda` and the
+optimizer in `optimizer`.
 
 ## Modulation decay (`--lam`)
 

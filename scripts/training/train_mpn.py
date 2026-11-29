@@ -22,7 +22,8 @@ first-MP-layer modulation-column sensitivities for input weights and biases.
 paired uses diag_mtrace only for local_diag_rflo, direct three-factor input
 updates for local_direct, and full BPTT for bptt; row-local is unsupported.
 three_factor forces direct input gradients even under BPTT. All start from the
-SAME init (deepcopy), SAME per-step data, SAME held-out valid set, own Adam + scheduler,
+SAME init (deepcopy), SAME per-step data, SAME held-out valid set, own optimizer (Adam
+unless --optimizer adamw) + scheduler,
 via sequence_gradients() which writes .grad for optimizer.step().
 
 Output: one figure with two panels — training and testing (held-out) accuracy vs
@@ -305,6 +306,10 @@ BATCH = 128                   # --batch-size; validation uses 3*BATCH samples
 LR = 1e-3                     # one_task.py: lr = 1e-3
 HEAD_LR_MULT = 1.0            # auxiliary readouts only; BPTT heads are unused
 LR_SCHEDULE = "plateau"       # legacy main-loss scheduling; "constant" disables it
+# --optimizer. "adam" adds weight decay (REG_LAMBDA, --weight-decay) to the gradient as
+# coupled L2; "adamw" applies it decoupled and, when no coefficient is given, uses
+# PyTorch's AdamW default (tc.ADAMW_WEIGHT_DECAY). Neither decays biases.
+OPTIMIZER = "adam"
 # ReduceLROnPlateau knobs (plateau only): after LR_PATIENCE consecutive training steps
 # without a new best MAIN validation loss, every group's lr is multiplied by LR_FACTOR.
 # Historical values 30 / 0.95 decay fast on noisy validation curves (about 1000x over
@@ -396,6 +401,7 @@ def build_params():
         "lr_schedule": LR_SCHEDULE,
         "lr_patience": LR_PATIENCE,
         "lr_factor": LR_FACTOR,
+        "optimizer": OPTIMIZER,
         "n_batches": BATCH,
         "batch_size": BATCH,
         "valid_n_batch": BATCH * 3,
@@ -609,7 +615,7 @@ def _cfg():
         n_runs=N_RUNS, n_hidden=_hidden_widths()[0],
         batch=BATCH, n_datasets=N_DATASETS, lr=LR, grad_clip=GRAD_CLIP,
         head_lr_mult=HEAD_LR_MULT, lr_schedule=LR_SCHEDULE,
-        lr_patience=LR_PATIENCE, lr_factor=LR_FACTOR,
+        lr_patience=LR_PATIENCE, lr_factor=LR_FACTOR, optimizer=OPTIMIZER,
         log_every=LOG_EVERY, log_grad_align=LOG_GRAD_ALIGN, device=DEVICE, dtype=DTYPE,
         fig_dir=FIG_DIR, ckpt_dir=CKPT_DIR, save_nets=SAVE_NETS,
         arch_tag=_arch_tag(), arch_desc=_arch_desc(),
@@ -837,8 +843,17 @@ def parse_arguments(argv=None):
 
     g = p.add_argument_group("training and logging")
     g.add_argument("--lr", type=float, default=LR,
-                   help="base Adam learning rate, including the main readout "
+                   help="base learning rate, including the main readout "
                         "(default: %(default)s)")
+    g.add_argument("--optimizer", choices=list(tc.OPTIMIZERS), default=OPTIMIZER,
+                   help="adam: weight decay is added to the gradient (coupled L2); "
+                        "adamw: weight decay shrinks the weights directly (decoupled). "
+                        "Without weight decay the two make the same update. Applies to "
+                        "every rule. Default: %(default)s.")
+    g.add_argument("--weight-decay", type=float, default=None,
+                   help="weight-decay coefficient for weight matrices; biases are never "
+                        f"decayed. Default: {REG_LAMBDA:g} with adam, "
+                        f"{tc.ADAMW_WEIGHT_DECAY:g} (PyTorch's AdamW default) with adamw.")
     g.add_argument("--head-lr-mult", type=float, default=HEAD_LR_MULT,
                    help="auxiliary readout learning rate = --lr times this multiplier. "
                         "Applies to local_readout/mixed heads under local rules only; "
@@ -926,6 +941,10 @@ def resolve_defaults_and_legacy_options(p, args):
 
     if args.grad_align is None:
         args.grad_align = False if args.dfa else LOG_GRAD_ALIGN
+    if args.weight_decay is None:
+        # AdamW without decay would repeat Adam, so it falls back to PyTorch's default.
+        args.weight_decay = (tc.ADAMW_WEIGHT_DECAY
+                             if args.optimizer == "adamw" and not REG_LAMBDA else REG_LAMBDA)
     # A local signal swaps only the two module defaults that would conflict with it:
     # an 'exact' input mode (a BPTT splice is not local) and a non-zero cross-layer
     # correction (inter-module by construction). Explicit flags are left alone.
@@ -953,7 +972,8 @@ def validate_config(p, args):
     local_signal = args.learning_signal != "global"
     try:
         tc.validate_optim_options(args.lr, args.head_lr_mult, args.lr_schedule,
-                                  args.lr_patience, args.lr_factor)
+                                  args.lr_patience, args.lr_factor,
+                                  args.optimizer, args.weight_decay)
     except ValueError as exc:
         p.error(str(exc))
     if args.input_mode in ('diag_mtrace', 'paired') and (
@@ -1041,7 +1061,7 @@ def main():
     global DFA_PRESET
     global RFLO_TRACE_RHO, LAM, ETA
     global SEED, LEARNING_SIGNAL, LOCAL_SIGNAL_ALPHA
-    global LR, HEAD_LR_MULT, LR_SCHEDULE, LR_PATIENCE, LR_FACTOR
+    global LR, HEAD_LR_MULT, LR_SCHEDULE, LR_PATIENCE, LR_FACTOR, OPTIMIZER, REG_LAMBDA
     global RESIDUAL_SCALE
     global ACTIVATION, MP_INPUT_ROUTING, MP_INPUT_NORM, MP_INPUT_NORM_EPS, MP_INPUT_NORM_SKIP_FIRST
     global MP_WEIGHT_INIT_SCALE
@@ -1064,6 +1084,8 @@ def main():
     LR_SCHEDULE = args.lr_schedule
     LR_PATIENCE = args.lr_patience
     LR_FACTOR = args.lr_factor
+    OPTIMIZER = args.optimizer
+    REG_LAMBDA = args.weight_decay
     FEEDBACK_MODE = args.feedback
     INPUT_MODE = args.input_mode
     LOCAL_BIAS_MODE = args.local_bias_mode

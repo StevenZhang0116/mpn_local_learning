@@ -186,7 +186,7 @@ python scripts/training/train_mpn.py --net dmpn --task wh_mid --hidden 16 16 \
 | Local readout heads, `--head-lr-mult`, `--lr-schedule` | [docs/local_readout_heads.md](docs/local_readout_heads.md) |
 | `--input-mode` (`diag_mtrace`, `paired`) | [docs/input_modes.md](docs/input_modes.md) |
 | Input-trace derivation and limitations | [docs/input_modulation_trace.md](docs/input_modulation_trace.md) |
-| `--mp-type`, modulation bounds, `--lam`, `--eta`, `--rflo-trace-rho`, `--residual-scale` | [docs/plasticity_settings.md](docs/plasticity_settings.md) |
+| `--mp-type`, modulation bounds, `--optimizer`, `--weight-decay`, `--lam`, `--eta`, `--rflo-trace-rho`, `--residual-scale` | [docs/plasticity_settings.md](docs/plasticity_settings.md) |
 | Additive MPN equations and tests | [docs/additive_mpn.md](docs/additive_mpn.md) |
 | `--mp-input-norm rms`: equations, trace-gain measurements | [docs/mp_input_norm.md](docs/mp_input_norm.md) |
 | Analysis and diagnostic scripts in `notebooks/` and `scripts/analysis/` | [docs/analysis_scripts.md](docs/analysis_scripts.md) |

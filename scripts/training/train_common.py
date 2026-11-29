@@ -37,6 +37,14 @@ from mpn import masked_mse_loss_and_output_grad, resolve_input_mode, resolve_loc
 from mpn import mp_weight_init_gain
 
 
+# Optimizers a run can use (--optimizer). They differ only in how weight decay is
+# applied: 'adam' adds it to the gradient (coupled L2), 'adamw' shrinks the weights
+# directly (decoupled). Without weight decay the two make the same update, so a run
+# that asks for AdamW without giving a coefficient gets PyTorch's AdamW default.
+OPTIMIZERS = ("adam", "adamw")
+ADAMW_WEIGHT_DECAY = 0.01
+
+
 @dataclass
 class RunConfig:
     """All knobs + hooks for one train/compare experiment. Callers build this
@@ -125,6 +133,8 @@ class RunConfig:
     # the historical values; a larger patience decays more slowly.
     lr_patience: int = 30
     lr_factor: float = 0.95
+    # One of OPTIMIZERS. The weight-decay coefficient is train_params['reg_lambda'].
+    optimizer: str = "adam"
     # Unified name of the (learning_signal, feedback_mode) pair the run uses — the
     # CLI's --learning-signal value (train_mpn.SIGNAL_MODES: exact_spatial /
     # layerwise_fa / dfa / local_readout / mixed). Recorded next to the two model
@@ -197,6 +207,8 @@ def param_tag(cfg):
         tag += f"_sched-{cfg.lr_schedule}"
     elif (getattr(cfg, "lr_patience", 30), getattr(cfg, "lr_factor", 0.95)) != (30, 0.95):
         tag += f"_pat{cfg.lr_patience}_fac{cfg.lr_factor:g}"
+    if getattr(cfg, "optimizer", "adam") != "adam":
+        tag += f"_opt-{cfg.optimizer}"
     if cfg.tag_extra:
         tag += f"_{cfg.tag_extra}"
     return tag
@@ -383,8 +395,13 @@ def effective_rule_summary(cfg, net, rule):
     return ", ".join(parts)
 
 
-def validate_optim_options(lr, head_lr_mult, lr_schedule, lr_patience=30, lr_factor=0.95):
+def validate_optim_options(lr, head_lr_mult, lr_schedule, lr_patience=30, lr_factor=0.95,
+                           optimizer="adam", weight_decay=0.0):
     """Shared CLI/programmatic validation, before constructing an optimizer."""
+    if optimizer not in OPTIMIZERS:
+        raise ValueError(f"--optimizer must be one of: {', '.join(OPTIMIZERS)}")
+    if not np.isfinite(weight_decay) or weight_decay < 0:
+        raise ValueError("--weight-decay must be finite and nonnegative")
     if not np.isfinite(lr) or lr <= 0:
         raise ValueError("--lr must be finite and positive")
     if not np.isfinite(head_lr_mult) or head_lr_mult <= 0:
@@ -400,8 +417,11 @@ def validate_optim_options(lr, head_lr_mult, lr_schedule, lr_patience=30, lr_fac
 
 
 def make_optim(net, lr, weight_decay=0.0, *, head_lr_mult=1.0,
-               lr_schedule="plateau", lr_patience=30, lr_factor=0.95):
-    """Adam with coupled L2: (weight_decay / 2) * sum(W**2), excluding biases.
+               lr_schedule="plateau", lr_patience=30, lr_factor=0.95, optimizer="adam"):
+    """Adam (default) or AdamW. weight_decay acts on weight matrices, never on biases:
+    under 'adam' it is coupled L2, the penalty (weight_decay / 2) * sum(W**2) added to
+    the gradient; under 'adamw' it is decoupled, W <- W - lr * weight_decay * W at
+    every step. With weight_decay = 0 the two optimizers make the same update.
     Weight matrices = every _trainable_params key starting with 'W' plus the local
     readout heads' weights ('head_W*'), which are readouts like W_output.
     The default keeps the original parameter-group layout and scheduler exactly.
@@ -411,7 +431,8 @@ def make_optim(net, lr, weight_decay=0.0, *, head_lr_mult=1.0,
     new best validation loss) and decay factor; the defaults are the historical
     30 / 0.95, and --lr-schedule constant ignores both.
     """
-    validate_optim_options(lr, head_lr_mult, lr_schedule, lr_patience, lr_factor)
+    validate_optim_options(lr, head_lr_mult, lr_schedule, lr_patience, lr_factor,
+                           optimizer, weight_decay)
     trainable = [p for p in net.parameters() if p.requires_grad]
     if weight_decay:
         weight_ids = {id(parameter) for name, parameter in net._trainable_params().items()
@@ -443,7 +464,12 @@ def make_optim(net, lr, weight_decay=0.0, *, head_lr_mult=1.0,
                 if params:
                     groups.append({**group, 'params': params,
                                    'lr': lr * head_lr_mult if is_head else lr})
-    opt = torch.optim.Adam(groups, lr=lr)
+    if optimizer == "adamw":
+        # The explicit 0 keeps PyTorch's AdamW default (0.01) off the groups that
+        # carry no decay of their own, biases included.
+        opt = torch.optim.AdamW(groups, lr=lr, weight_decay=0.0)
+    else:
+        opt = torch.optim.Adam(groups, lr=lr)
     sch = None
     if lr_schedule == "plateau":
         sch = torch.optim.lr_scheduler.ReduceLROnPlateau(
@@ -532,7 +558,10 @@ def run_seed(cfg, seed, record_steps):
 
     weight_decay = (float(train_params.get('reg_lambda', 0.0))
                     if train_params.get('weight_reg') == 'L2' else 0.0)
-    if weight_decay:
+    optimizer = getattr(cfg, "optimizer", "adam")
+    if weight_decay and optimizer == "adamw":
+        print(f"  Weight decay: {weight_decay:g} (AdamW decoupled decay; biases excluded)")
+    elif weight_decay:
         print(f"  L2 weight regularization: {weight_decay:g} (Adam coupled decay; biases excluded)")
     nets, optims, clip_groups = {}, {}, {}
     for rule in cfg.rules_to_run:
@@ -548,7 +577,8 @@ def run_seed(cfg, seed, record_steps):
                                  head_lr_mult=cfg.head_lr_mult,
                                  lr_schedule=cfg.lr_schedule,
                                  lr_patience=getattr(cfg, "lr_patience", 30),
-                                 lr_factor=getattr(cfg, "lr_factor", 0.95))
+                                 lr_factor=getattr(cfg, "lr_factor", 0.95),
+                                 optimizer=optimizer)
         # Main parameters and local readout heads are norm-clipped as SEPARATE
         # groups (same threshold), so the heads' gradients never alter the main
         # network's clipped update. Without heads the aux group is empty and the
@@ -817,6 +847,7 @@ def run_seed(cfg, seed, record_steps):
                 "lr_schedule": cfg.lr_schedule,
                 "lr_patience": getattr(cfg, "lr_patience", 30),
                 "lr_factor": getattr(cfg, "lr_factor", 0.95),
+                "optimizer": optimizer,
                 "learning_rates": learning_rate_snapshot(nets[rule], optims[rule][1]),
                 "seed": seed,
             }, path)
@@ -925,6 +956,7 @@ def save_plot_data(cfg, record_steps, runs, agg, path=None,
         "n_datasets": cfg.n_datasets, "lr": cfg.lr, "n_runs": cfg.n_runs,
         "head_lr_mult": cfg.head_lr_mult, "lr_schedule": cfg.lr_schedule,
         "lr_patience": getattr(cfg, "lr_patience", 30), "lr_factor": getattr(cfg, "lr_factor", 0.95),
+        "optimizer": getattr(cfg, "optimizer", "adam"),
         "feedback_mode": cfg.feedback_mode, "input_normalize": cfg.input_normalize,
         "activation": getattr(cfg, "activation", "tanh"),
         "mp_input_routing": getattr(cfg, "mp_input_routing", "dense"),
@@ -1020,6 +1052,7 @@ def save_config(cfg, path=None):
             "batch": cfg.batch, "n_datasets": cfg.n_datasets, "lr": cfg.lr,
             "head_lr_mult": cfg.head_lr_mult, "lr_schedule": cfg.lr_schedule,
             "lr_patience": getattr(cfg, "lr_patience", 30), "lr_factor": getattr(cfg, "lr_factor", 0.95),
+            "optimizer": getattr(cfg, "optimizer", "adam"),
             "grad_clip": cfg.grad_clip, "log_every": cfg.log_every,
             "device": str(cfg.device), "dtype": str(cfg.dtype),
             "metric": cfg.metric, "acc_label": cfg.acc_label,
@@ -1117,7 +1150,7 @@ def run_experiment(cfg):
           f"lr_schedule={cfg.lr_schedule}"
           + (f" (patience={getattr(cfg, 'lr_patience', 30)}, factor={getattr(cfg, 'lr_factor', 0.95):g})"
              if cfg.lr_schedule == "plateau" else "")
-          + f" clip={cfg.grad_clip}")
+          + f" optimizer={getattr(cfg, 'optimizer', 'adam')} clip={cfg.grad_clip}")
     print(f"Device: {cfg.device}  dtype: {cfg.dtype}"
           f"{f'  signal: {cfg.signal_mode}' if getattr(cfg, 'signal_mode', '') else ''}"
           f"  feedback: {cfg.feedback_mode}"
