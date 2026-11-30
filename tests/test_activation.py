@@ -100,8 +100,10 @@ class TestActivation(unittest.TestCase):
                          {k: v.shape for k, v in tanh_net.state_dict().items()})
 
     def test_single_mp_layer_row_local_is_bptt(self):
+        # The three objectives: MSE at every step, cross-entropy at the last step, and
+        # cross-entropy at every step but the first.
         for name in train_mpn.ACTIVATIONS:
-            for task_name in ('wh_mid_T12', 'twohop_K4_d2'):
+            for task_name in ('wh_mid_T12', 'twohop_K4_d2', 'repalt_sym_T12'):
                 with self.subTest(activation=name, task=task_name):
                     net, batch, loss_kw = build(task_name, name, hidden=(6,))
                     ref = gradients(net, 'bptt', batch, loss_kw)

@@ -32,8 +32,8 @@ A Task also declares its OBJECTIVE via a `loss_and_grad` attribute (the
              Passing None keeps the net on its module-local fast path (the local
              rules' single-pass masked-MSE branch), so the default tasks are
              byte-for-byte unchanged.
-    fn    -> a task-specific loss (seq-MNIST and two-hop recall use masked
-             cross-entropy on logits).
+    fn    -> a task-specific loss (seq-MNIST, two-hop recall and the
+             repeat/alternate tasks use masked cross-entropy on logits).
              Any non-default loss routes the local rules through their two-pass
              path (forward once for outputs, then loss_and_grad for grad_output).
 The objective is per-task by design; different tasks need not share one loss.
@@ -45,7 +45,13 @@ The objective is per-task by design; different tasks need not share one loss.
     'twohop[_K..][_d..]' -> TwoHopRecallTask          two-hop associative recall
     'wh_mid' / 'wh_out'[_a..][_b..][_g..][_T..] -> NonlinearSystemTask
                                                       nonlinear system identification
+    'repalt_sym' / 'repalt_trans'[_p..][_h..][_T..] -> RepeatAlternateTask
+                                                      hidden state from repeats and alternations
     anything else      -> MultiTaskAdapter()          the ring tasks (unchanged)
+
+A Task may also define `reference(task_params, train_params)`: the scores of fixed
+predictors on its held-out set, {name: {'accuracy': .., 'loss': ..}}. The training
+loop prints them once and draws them on its figure (see train_common.held_out_reference).
 """
 import os
 import re
@@ -58,6 +64,7 @@ import mpn_tasks
 from adding_tasks import AddingProblemTask
 from associative_recall_tasks import TwoHopRecallTask
 from nonlinear_system_tasks import NonlinearSystemTask, VARIANTS as WH_VARIANTS
+from repeat_alternate_tasks import RepeatAlternateTask, VARIANTS as REPALT_VARIANTS
 from mpn import masked_cross_entropy_loss_and_grad
 
 
@@ -67,8 +74,9 @@ class MultiTaskAdapter:
     the default (ring-task) behaviour is byte-for-byte preserved."""
 
     # The training loop plots this metric (see train_common). 'accuracy' → the
-    # accuracy() curve, percent, 0-110 y-range; 'loss' → the masked-MSE loss,
-    # log-y (used by regression tasks where accuracy is uninformative).
+    # accuracy() curve, percent, 0-110 y-range; 'loss' → the task's loss, log-y
+    # (used by the regression tasks, where accuracy is uninformative, and by the
+    # repeat/alternate tasks, where it can only move within a few points).
     metric = "accuracy"
     y_label = "angle accuracy (%)"
     loss_and_grad = None            # default masked MSE (net's module-local fast path)
@@ -314,12 +322,46 @@ def _wh_task(ruleset):
     return NonlinearSystemTask(variant=parts[1], **kwargs)
 
 
+def is_repalt(ruleset):
+    """True if the RULESET string names a repeat/alternate (repalt_sym / repalt_trans) variant."""
+    return str(ruleset).lower().split("_")[0] == "repalt"
+
+
+def _repalt_task(ruleset):
+    """Build a RepeatAlternateTask from the RULESET string. 'repalt_sym' and
+    'repalt_trans' use the defaults (p_repeat=0.75, hazard=0.025, 64 steps). Optional
+    fragments, in any order, change one value each: 'p<percent>' the probability
+    p_repeat, 'h<percent>' the hazard (the switch probability per step) and
+    'T<steps>' the sequence length, with 'p' as the decimal point.
+    'repalt_sym_p60_h0p5_T128' -> p_repeat=0.6, hazard=0.005, 128 steps."""
+    usage = ("use repalt_sym or repalt_trans, optionally followed by _p<percent>, "
+             "_h<percent> and _T<steps> ('p' is the decimal point), e.g. repalt_sym_p60_h0p5_T128")
+    parts = str(ruleset).lower().split("_")
+    if len(parts) < 2 or parts[1] not in REPALT_VARIANTS:
+        raise ValueError(f"cannot parse repeat/alternate task name {ruleset!r}; {usage}")
+    values = {}
+    for fragment in parts[2:]:
+        m = re.fullmatch(r"([pht])(\d+(?:p\d+)?)", fragment)
+        if m is None or m.group(1) in values or (m.group(1) == "t" and "p" in m.group(2)):
+            raise ValueError(f"cannot parse repeat/alternate task name {ruleset!r}; {usage}")
+        values[m.group(1)] = float(m.group(2).replace("p", "."))
+    kwargs = {}
+    if "p" in values:
+        kwargs["p_repeat"] = values["p"] / 100.0
+    if "h" in values:
+        kwargs["hazard"] = values["h"] / 100.0
+    if "t" in values:
+        kwargs["seq_len"] = int(values["t"])
+    return RepeatAlternateTask(variant=parts[1], **kwargs)
+
+
 def make_task(ruleset):
     """Map a RULESET string to a Task:
       'seqmnist' / 'seqmnist_pixel' -> SeqMNISTTask (row / pixel)
       'adding' (or 'adding_L<len>_m<marks>') -> AddingProblemTask
       'twohop' (or 'twohop_K<symbols>_d<delay>') -> TwoHopRecallTask
       'wh_mid' / 'wh_out' (or e.g. 'wh_mid_b95_g2p5_T32') -> NonlinearSystemTask
+      'repalt_sym' / 'repalt_trans' (or e.g. 'repalt_sym_p60_h0p5_T128') -> RepeatAlternateTask
       anything else                 -> multitask ring-task pipeline (unchanged)."""
     key = str(ruleset).lower()
     if key in ("seqmnist", "smnist", "mnist"):
@@ -332,6 +374,8 @@ def make_task(ruleset):
         return _twohop_task(key)
     if is_wh(key):
         return _wh_task(key)
+    if is_repalt(key):
+        return _repalt_task(key)
     return MultiTaskAdapter()
 
 

@@ -23,11 +23,17 @@ local rule on a two-MP-layer net, the RNN and the GRU). The nonlinear-system
 tasks (wh_mid / wh_out) are checked against the two recurrences by hand and
 against an independent convolution, for causality, for the pairing of the two
 variants, and for the linear (FIR) baseline that accuracy() is measured against.
-The two-hop and nonlinear-system illustration scripts (scripts/tasks/illustrations)
-are checked for the examples they draw and for writing their figures.
+The repeat/alternate tasks (repalt_sym / repalt_trans) are checked for the process
+that generates the trials, for the optimal filter (by hand and against the posterior
+summed over every state path), for the pairing of the two variants, for the scoring
+of every step but the first, and for the reference scores recorded with a run.
+The two-hop, nonlinear-system and repeat/alternate illustration scripts
+(scripts/tasks/illustrations) are checked for the examples they draw and for writing
+their figures.
 
 Run from this directory (mpn_local_learning/tests):  python test_tasks.py
 """
+import itertools
 import os
 import tempfile
 
@@ -487,6 +493,212 @@ def test_wh_task():
           short.fir_order == 16 and short.fir_coefficients()[0].shape == (16,))
 
 
+def _log_odds_by_enumeration(transition, p_repeat, hazard):
+    """Log-odds of the 'repeat' state (index 0) at every step of ONE trial, given the
+    transitions so far, straight from the definition: the probability of every state
+    path, summed by the path's last state. 0 at step 0."""
+    out = np.zeros(len(transition))
+    for t in range(1, len(transition)):
+        mass = [0.0, 0.0]
+        for path in itertools.product((0, 1), repeat=t + 1):
+            prob = 0.5
+            for k in range(1, t + 1):
+                prob *= hazard if path[k] != path[k - 1] else 1.0 - hazard
+                p_same = p_repeat if path[k] == 0 else 1.0 - p_repeat
+                prob *= p_same if transition[k] == 0 else 1.0 - p_same
+            mass[path[t]] += prob
+        out[t] = math.log(mass[0] / mass[1])
+    return out
+
+
+def test_repalt_task():
+    print("── RepeatAlternateTask (repalt_sym / repalt_trans) ──")
+    from repeat_alternate_tasks import (RepeatAlternateTask, repeat_alternate_generator,
+                                        latest_transition_log_odds, optimal_log_odds, score,
+                                        REPEAT, ALTERNATE)
+
+    # The generator: the three arrays agree with each other and follow the stated process.
+    drawn = repeat_alternate_generator(4000, 64, 0.75, 0.025, rng=np.random.RandomState(0))
+    state, symbol, transition = drawn["state"], drawn["symbol"], drawn["transition"]
+    check("generator: shapes and values",
+          state.shape == symbol.shape == transition.shape == (4000, 64)
+          and set(np.unique(state)) == {0, 1} and set(np.unique(symbol)) == {0, 1}
+          and set(np.unique(transition)) == {-1, 0, 1} and (REPEAT, ALTERNATE) == (0, 1))
+    check("transition = whether the symbol differs from the one before; none at step 0",
+          np.array_equal(transition[:, 1:], (symbol[:, 1:] != symbol[:, :-1]).astype(np.int64))
+          and bool((transition[:, 0] == -1).all()))
+    repeats, in_repeat = transition[:, 1:] == REPEAT, state[:, 1:] == REPEAT
+    rates = (float(repeats[in_repeat].mean()), float(repeats[~in_repeat].mean()))
+    check("a symbol repeats with probability 0.75 in 'repeat' and 0.25 in 'alternate'",
+          abs(rates[0] - 0.75) < 0.01 and abs(rates[1] - 0.25) < 0.01,
+          f"{rates[0]:.3f} / {rates[1]:.3f}")
+    switch = float((state[:, 1:] != state[:, :-1]).mean())
+    check("the state switches with probability 0.025 per step", abs(switch - 0.025) < 0.003,
+          f"{switch:.4f}")
+    check("the first state and the first symbol are each 50/50",
+          abs(state[:, 0].mean() - 0.5) < 0.03 and abs(symbol[:, 0].mean() - 0.5) < 0.03)
+    still = repeat_alternate_generator(50, 64, 0.75, 0.0, rng=np.random.RandomState(1))["state"]
+    check("hazard 0 never switches", bool((still == still[:, :1]).all()))
+
+    # The optimal filter. By hand: p_repeat 0.75 makes one transition worth a factor 3,
+    # and with hazard 0.25 the probabilities of 'repeat' go 3/4, 5/6, 2/5.
+    by_hand = optimal_log_odds(np.array([[-1, REPEAT, REPEAT, ALTERNATE]]), 0.75, 0.25)[0]
+    check("optimal filter by hand: log-odds 0, ln 3, ln 5, ln(2/3)",
+          np.allclose(by_hand, [0.0, math.log(3), math.log(5), math.log(2 / 3)], atol=1e-12),
+          f"{by_hand}")
+    short = repeat_alternate_generator(6, 7, 0.7, 0.2, rng=np.random.RandomState(2))["transition"]
+    enumerated = np.stack([_log_odds_by_enumeration(row, 0.7, 0.2) for row in short])
+    check("optimal filter = the posterior summed over every state path",
+          np.allclose(optimal_log_odds(short, 0.7, 0.2), enumerated, atol=1e-10))
+    counts = np.cumsum((transition == REPEAT).astype(float) - (transition == ALTERNATE), axis=1)
+    check("hazard 0: the filter counts repeats minus alternations",
+          np.allclose(optimal_log_odds(transition[:20], 0.75, 0.0), math.log(3) * counts[:20],
+                      atol=1e-9))
+    latest = latest_transition_log_odds(transition, 0.75)
+    check("latest-transition predictor: +ln 3 after a repeat, -ln 3 after an alternation, 0 at step 0",
+          np.allclose(latest[:, 1:], np.where(transition[:, 1:] == REPEAT, 1.0, -1.0) * math.log(3))
+          and not latest[:, 0].any())
+    s_latest = score(latest, state)
+    s_optimal = score(optimal_log_odds(transition, 0.75, 0.025), state)
+    coin = -(0.75 * math.log(0.75) + 0.25 * math.log(0.25))
+    check("latest transition scores accuracy 0.75 and the cross-entropy of a 0.75 coin",
+          abs(s_latest["accuracy"] - 0.75) < 0.01 and abs(s_latest["loss"] - coin) < 0.01,
+          f"{s_latest['accuracy']:.3f}, {s_latest['loss']:.3f} nats")
+    check("optimal filter scores about 0.88 and 0.30 nats at the defaults",
+          0.86 < s_optimal["accuracy"] < 0.90 and 0.27 < s_optimal["loss"] < 0.32,
+          f"{s_optimal['accuracy']:.3f}, {s_optimal['loss']:.3f} nats")
+    wrong_p = score(optimal_log_odds(transition, 0.9, 0.025), state)["loss"]
+    wrong_h = score(optimal_log_odds(transition, 0.75, 0.2), state)["loss"]
+    check("a filter with the wrong p_repeat or the wrong hazard scores a higher cross-entropy",
+          s_optimal["loss"] < min(wrong_p, wrong_h),
+          f"{s_optimal['loss']:.4f} < {wrong_p:.4f}, {wrong_h:.4f}")
+    tiny = score(np.array([[9.0, 2.0, -2.0, 0.0]]), np.array([[ALTERNATE, REPEAT, REPEAT, REPEAT]]))
+    by_hand = (math.log1p(math.exp(-2)) + math.log1p(math.exp(2)) + math.log(2)) / 3
+    check("score: step 0 is not scored, and a zero log-odds counts as half right",
+          abs(tiny["accuracy"] - 0.5) < 1e-12 and abs(tiny["loss"] - by_hand) < 1e-12)
+
+    # Task hooks: widths, recorded setup, batch layout, the pairing of the variants.
+    sym, trans = RepeatAlternateTask("sym"), RepeatAlternateTask("trans")
+    check("defaults", (sym.p_repeat, sym.hazard, sym.seq_len, sym.feat_dim, sym.n_output)
+          == (0.75, 0.025, 64, 2, 2))
+    tp, trp, npar = sym.init_params({"dt": 40}, {"valid_n_batch": 96}, {"n_neurons": [5, 20, 7]})
+    tp_t, _, _ = trans.init_params({"dt": 40}, {"valid_n_batch": 96}, {"n_neurons": [5, 20, 7]})
+    check("init_params net widths", npar["n_neurons"] == [2, 20, 2] and npar["prefs"] is None,
+          f"n_neurons={npar['n_neurons']}")
+    check("init_params records the task",
+          (tp["variant"], tp["p_repeat"], tp["hazard"], tp["seq_len"], tp["valid_seed"])
+          == ("sym", 0.75, 0.025, 64, 1234) and tp_t["variant"] == "trans")
+
+    np.random.seed(3); xs, ys, ms = sym.train_batch(tp, trp, 8, "cpu", torch.float32)
+    np.random.seed(3); xt, yt, mt = trans.train_batch(tp_t, trp, 8, "cpu", torch.float32)
+    np.random.seed(3); xr, yr, _ = sym.train_batch(tp, trp, 8, "cpu", torch.float32)
+    check("train batch shape", tuple(xs.shape) == tuple(ys.shape) == tuple(ms.shape) == (8, 64, 2),
+          f"x={tuple(xs.shape)} y={tuple(ys.shape)} mask={tuple(ms.shape)}")
+    check("every step but the first is scored (both outputs)",
+          float(ms[:, 0].sum()) == 0.0 and bool((ms[:, 1:] == 1).all()))
+    check("the target is one-hot at every step", bool((ys.sum(-1) == 1).all()))
+    check("repalt_sym shows one symbol per step", bool((xs.sum(-1) == 1).all()))
+    check("train batch deterministic per np-seed", torch.equal(xs, xr) and torch.equal(ys, yr))
+    differs = (xs[:, 1:].argmax(-1) != xs[:, :-1].argmax(-1)).long()
+    check("same seed: repalt_trans codes whether each symbol of repalt_sym differs from the one before",
+          torch.equal(xt[:, 1:].argmax(-1), differs) and bool((xt[:, 1:].sum(-1) == 1).all()))
+    check("repalt_trans: the first step is blank", float(xt[:, 0].sum()) == 0.0)
+    check("same seed: the two variants share targets and mask",
+          torch.equal(ys, yt) and torch.equal(ms, mt))
+    two = RepeatAlternateTask("trans", seq_len=2).train_batch(tp_t, trp, 5, "cpu", torch.float32)
+    check("the shortest trial (2 steps) has one scored step",
+          tuple(two[0].shape) == (5, 2, 2) and float(two[2].sum()) == 5 * 2)
+
+    # Held-out set: fixed, independent of the training RNG, shared by the variants.
+    before = np.random.get_state()[1].copy()
+    v = sym.valid_batch(tp, trp, "cpu", torch.float32)
+    check("valid batch does not consume np.random", np.array_equal(before, np.random.get_state()[1]))
+    np.random.seed(11)
+    v2 = RepeatAlternateTask("sym").valid_batch(tp, trp, "cpu", torch.float32)
+    vt = trans.valid_batch(tp_t, trp, "cpu", torch.float32)
+    check("valid batch has valid_n_batch trials", tuple(v[0].shape) == (96, 64, 2))
+    check("valid batch fixed across calls and task instances",
+          torch.equal(v[0], v2[0]) and torch.equal(v[1], v2[1]))
+    check("valid batch: the same trials for both variants",
+          torch.equal(v[1], vt[1]) and torch.equal(v[2], vt[2])
+          and torch.equal(vt[0][:, 1:].argmax(-1),
+                          (v[0][:, 1:].argmax(-1) != v[0][:, :-1].argmax(-1)).long()))
+    other = sym.valid_batch({**tp, "valid_seed": 99}, trp, "cpu", torch.float32)
+    check("valid_seed selects the held-out set", not torch.equal(v[0], other[0]))
+
+    # The recorded reference scores are what the task's own loss and accuracy give the
+    # two predictors, with the transitions read off the INPUTS of the held-out batch.
+    x_v, y_v, m_v = (part.double() for part in vt)
+    seen = torch.where(x_v.sum(-1) > 0, x_v.argmax(-1), torch.full(x_v.shape[:2], -1)).numpy()
+    for name, log_odds in (("latest transition", latest_transition_log_odds(seen, 0.75)),
+                           ("optimal filter", optimal_log_odds(seen, 0.75, 0.025))):
+        logits = torch.stack([torch.as_tensor(log_odds), torch.zeros(seen.shape, dtype=torch.float64)],
+                             dim=-1)
+        loss = float(mpn.masked_cross_entropy_loss_and_grad(logits, y_v, m_v)[0])
+        accuracy = trans.accuracy(None, logits, y_v, m_v, x_v)
+        recorded = tp["reference"][name]
+        check(f"recorded reference '{name}' = the task's loss and accuracy for that predictor",
+              abs(recorded["loss"] - loss) < 1e-9 and abs(recorded["accuracy"] - accuracy) < 1e-6,
+              f"accuracy {recorded['accuracy']:.4f}, loss {recorded['loss']:.4f} nats")
+    check("both variants record the same reference scores, optimal filter ahead",
+          tp_t["reference"] == tp["reference"] == sym.reference(tp, trp)
+          and list(tp["reference"]) == ["latest transition", "optimal filter"]
+          and tp["reference"]["optimal filter"]["loss"] < tp["reference"]["latest transition"]["loss"])
+
+    # accuracy: the fraction of scored steps
+    wrong = torch.roll(v[1], shifts=1, dims=-1)          # the other state at every step
+    check("accuracy(perfect) = 1, accuracy(all wrong) = 0",
+          sym.accuracy(None, v[1], v[1], v[2], v[0]) == 1.0
+          and sym.accuracy(None, wrong, v[1], v[2], v[0]) == 0.0)
+    first_wrong = v[1].clone(); first_wrong[:, 0] = wrong[:, 0]
+    check("accuracy ignores the unscored first step",
+          sym.accuracy(None, first_wrong, v[1], v[2], v[0]) == 1.0)
+    half = v[1].clone(); half[:48] = wrong[:48]
+    check("accuracy is the fraction of scored steps",
+          abs(sym.accuracy(None, half, v[1], v[2], v[0]) - 0.5) < 1e-6)
+
+
+def test_repalt_illustration():
+    """scripts/tasks/illustrations/plot_repeat_alternate_task.py: the trial it draws is
+    the task's own, shown as both tasks code it, and the script writes its figure."""
+    from repeat_alternate_tasks import optimal_log_odds, latest_transition_log_odds
+    module, path = _load_illustration("plot_repeat_alternate_task")
+    data = module.example(seed=0, n_pool=400)
+    sym, trans = data["tasks"]["sym"], data["tasks"]["trans"]
+    trial = sym._sample(1, np.random.RandomState(0))
+    check("illustration repalt: the trial is the task's own",
+          (sym.variant, trans.variant) == ("sym", "trans")
+          and all(np.array_equal(data[key], trial[key][0]) for key in ("state", "symbol", "transition")))
+    for variant, task in data["tasks"].items():
+        inputs, labels, mask = task._make_batch(trial, "cpu", torch.float64)
+        check(f"illustration repalt_{variant}: the drawn input, target and scored steps are the task's",
+              np.array_equal(data["inputs"][variant], inputs[0].numpy())
+              and np.array_equal(data["target"], labels[0].numpy())
+              and np.array_equal(data["scored"], mask[0, :, 0].numpy() > 0))
+    check("illustration repalt: the state changes in the example, and step 0 is not scored",
+          len(module.state_runs(data["state"])) >= 2 and not data["scored"][0] and data["scored"][1:].all())
+    for key, log_odds in (("p_optimal", optimal_log_odds(trial["transition"], 0.75, 0.025)),
+                          ("p_latest", latest_transition_log_odds(trial["transition"], 0.75))):
+        check(f"illustration repalt: {key} is the task's reference predictor",
+              np.allclose(data[key], 1.0 / (1.0 + np.exp(-log_odds[0])), rtol=0, atol=1e-12))
+    check("illustration repalt: the optimal filter beats the latest transition on the pool",
+          data["pool"]["optimal filter"]["loss"] < data["pool"]["latest transition"]["loss"]
+          and data["pool"]["optimal filter"]["accuracy"] > data["pool"]["latest transition"]["accuracy"])
+    runs = module.state_runs(np.array([0, 0, 1, 1, 1, 0]))
+    check("illustration repalt: state_runs lists every run of one state", runs == [(0, 1, 0), (2, 4, 1), (5, 5, 0)])
+    other = module.example("p65_h1_T32", n_pool=16)
+    check("illustration repalt: --params builds both tasks from the task-name fragments",
+          all((other["tasks"][v].p_repeat, other["tasks"][v].hazard, other["tasks"][v].seq_len)
+              == (0.65, 0.01, 32) for v in ("sym", "trans")) and other["state"].shape == (32,))
+    check("illustration repalt: default output names",
+          module.default_output().name == "repeat_alternate_task.png"
+          and module.default_output("p65_h1").name == "repeat_alternate_task_p65_h1.png"
+          and module.default_output().parent == path.parent)
+    with tempfile.TemporaryDirectory() as directory:
+        written = module.main(["--output", os.path.join(directory, "repalt.png")])
+        check("illustration repalt: the script writes its figure", os.path.getsize(written) > 10_000)
+
+
 def test_registry():
     print("── registry (make_task / acc_label_for) ──")
     check("seqmnist -> SeqMNISTTask row",
@@ -540,6 +752,27 @@ def test_registry():
         check(f"malformed name {bad} is rejected", rejected)
     check("acc_label / metric wh", tasks.acc_label_for("wh_mid") == "MSE loss"
           and tasks.metric_for("wh_out") == "loss")
+    repalt = tasks.make_task("repalt_sym")
+    check("repalt_sym -> RepeatAlternateTask (p_repeat=0.75, hazard=0.025, T=64)",
+          isinstance(repalt, tasks.RepeatAlternateTask)
+          and (repalt.variant, repalt.p_repeat, repalt.hazard, repalt.seq_len) == ("sym", 0.75, 0.025, 64))
+    check("repalt_trans -> the 'trans' variant", tasks.make_task("repalt_trans").variant == "trans")
+    parsed = tasks.make_task("repalt_trans_T128_p60_h0p5")
+    check("repalt_trans_T128_p60_h0p5 parses length/p_repeat/hazard",
+          (parsed.variant, parsed.p_repeat, parsed.hazard, parsed.seq_len) == ("trans", 0.6, 0.005, 128))
+    check("repalt_sym_p62p5 reads 'p' as the decimal point",
+          tasks.make_task("repalt_sym_p62p5").p_repeat == 0.625)
+    for bad in ("repalt", "repalt_foo", "repalt_sym_x3", "repalt_sym_p", "repalt_sym_p75_p80",
+                "repalt_sym_T3p5", "repalt_sym_p50", "repalt_sym_p100", "repalt_sym_h60",
+                "repalt_sym_T1"):
+        try:
+            tasks.make_task(bad)
+            rejected = False
+        except ValueError:
+            rejected = True
+        check(f"malformed name {bad} is rejected", rejected)
+    check("acc_label / metric repalt", tasks.acc_label_for("repalt_sym") == "cross-entropy (nats)"
+          and tasks.metric_for("repalt_trans") == "loss")
     check("ring task -> MultiTaskAdapter",
           isinstance(tasks.make_task("delaygo"), tasks.MultiTaskAdapter))
     check("acc_label seqmnist", tasks.acc_label_for("seqmnist") == "classification accuracy (%)")
@@ -669,6 +902,45 @@ def test_integration_twohop():
               and all(bool(torch.isfinite(p).all()) for p in params))
 
 
+def test_integration_repalt():
+    print("── integration: repeat/alternate, cross-entropy at every scored step ──")
+    for name in ("repalt_sym_T12", "repalt_trans_T12"):
+        t = tasks.make_task(name)
+        tp, trp, _ = t.init_params({"dt": 40}, {"valid_n_batch": 32}, {"n_neurons": [1, 16, 16, 1]})
+        np.random.seed(0)
+        xb, yb, mb = t.train_batch(tp, trp, 16, "cpu", torch.float32)
+        target = yb[:, 1:].argmax(-1)
+        cases = [("MPN (2 MP layers)", "dmpn", mpn.DeepMultiPlasticNet, rule, ("W", "W1", "W_output"))
+                 for rule in ("bptt", "local_direct", "local_diag_rflo")]
+        cases += [(label, "vanilla", cls, rule, ("W_input", "W_rec", "W_output"))
+                  for label, cls in (("RNN", rnn.LeakyRNN), ("GRU", gru.GRU))
+                  for rule in ("bptt", "local_diag_rflo")]
+        for label, net_type, cls, rule, keys in cases:
+            torch.manual_seed(0); np.random.seed(0)
+            npar = _net_params(net_type, t.feat_dim, 16, t.n_output)
+            if net_type == "dmpn":
+                npar["n_neurons"] = [t.feat_dim, 16, 16, t.n_output]      # embedding + two MP layers
+            npar["learning_rule"] = rule
+            net = cls(npar, verbose=False).to(torch.float32)
+            net.learning_rule = rule
+            params = [p for p in net.parameters() if p.requires_grad]
+            before = [p.detach().clone() for p in params]
+            opt = torch.optim.Adam(params, lr=1e-3)
+            opt.zero_grad()
+            g = net.sequence_gradients(xb, yb, mb, loss_and_grad=t.loss_and_grad)
+            ce = F.cross_entropy(g["outputs"][:, 1:].reshape(-1, t.n_output), target.reshape(-1))
+            check(f"{name} {label} {rule}: loss is the cross-entropy over every step but the first",
+                  abs(float(g["loss"]) - float(ce)) < 1e-5, f"{float(g['loss']):.4f} vs {float(ce):.4f}")
+            check(f"{name} {label} {rule}: gradients finite and nonzero ({', '.join(keys)})",
+                  all(bool(torch.isfinite(g[k]).all()) and float(g[k].abs().sum()) > 0 for k in keys))
+            opt.step()
+            if net.param_clamping:
+                net.param_clamp()
+            check(f"{name} {label} {rule}: the update changes the parameters and keeps them finite",
+                  any(not torch.equal(p, b) for p, b in zip(params, before))
+                  and all(bool(torch.isfinite(p).all()) for p in params))
+
+
 if __name__ == "__main__":
     print("=" * 68)
     check_seqmnist_task("row", 28, 28)
@@ -678,11 +950,14 @@ if __name__ == "__main__":
     test_twohop_illustration()
     test_wh_task()
     test_wh_illustration()
+    test_repalt_task()
+    test_repalt_illustration()
     test_registry()
     test_integration_seqmnist()
     test_integration_adding()
     test_integration_wh()
     test_integration_twohop()
+    test_integration_repalt()
     print("=" * 68)
     print(f"{'ALL TASK TESTS PASSED' if FAIL == 0 else f'{FAIL} CHECK(S) FAILED'}  "
           f"({PASS} passed, {FAIL} failed)")

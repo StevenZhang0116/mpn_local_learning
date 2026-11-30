@@ -151,13 +151,15 @@ class RunConfig:
     # "hidden={n_hidden}" as before.
     arch_desc: str = ""
     # y-axis label for the plotted panels (task-dependent: an accuracy label for the
-    # ring tasks, seq-MNIST and two-hop recall; a loss label for the adding problem
-    # and the nonlinear-system tasks).
+    # ring tasks, seq-MNIST and two-hop recall; a loss label for the adding problem,
+    # the nonlinear-system tasks and the repeat/alternate tasks).
     acc_label: str = "angle accuracy (%)"
     # Which curve the figure shows: 'accuracy' (percent, 0-110 y) or 'loss'
-    # (masked-MSE, log-y). The regression tasks use 'loss': accuracy is uninformative
-    # for the adding problem, and the nonlinear-system tasks' accuracy hook returns a
-    # skill score that can be negative. The accuracy hook is logged either way.
+    # (the task's loss, log-y). The regression tasks use 'loss': accuracy is
+    # uninformative for the adding problem, and the nonlinear-system tasks' accuracy
+    # hook returns a skill score that can be negative. The repeat/alternate tasks use
+    # it too (their cross-entropy): accuracy can only move within a few points there.
+    # The accuracy hook is logged either way.
     metric: str = "accuracy"
     # At each recorded step, also log the per-weight-matrix cosine similarity
     # between every non-BPTT rule's gradient and the TRUE BPTT gradient at the same
@@ -861,11 +863,13 @@ def run_seed(cfg, seed, record_steps):
 
 
 # ─── Plotting / persistence ───────────────────────────────────────────────────
-def plot(cfg, record_steps, agg, rules, title_suffix, save_to):
+def plot(cfg, record_steps, agg, rules, title_suffix, save_to, reference=None):
     """One figure, two panels (train / test), each rule mean ± std. The plotted
     metric follows cfg.metric: 'accuracy' → percent, linear 0-110 y; 'loss' →
-    masked-MSE, log y. Driven purely by the passed arrays so it works both live
-    and from a reloaded .npz (replot_from_npz)."""
+    the task's loss, log y. Driven purely by the passed arrays so it works both live
+    and from a reloaded .npz (replot_from_npz). `reference` (see
+    held_out_reference) adds one labelled dashed line per reference predictor, at its
+    held-out score, to both panels."""
     metric = getattr(cfg, "metric", "accuracy")
     is_loss = (metric == "loss")
     scale = 1.0 if is_loss else 100.0     # accuracy stored as fraction → percent
@@ -880,6 +884,12 @@ def plot(cfg, record_steps, agg, rules, title_suffix, save_to):
             color = cfg.rule_color.get(rule, None)
             ax.plot(steps, mean, color=color, label=cfg.rule_label.get(rule, rule), lw=2)
             ax.fill_between(steps, mean - std, mean + std, color=color, alpha=0.2)
+        for name, scores in (reference or {}).items():
+            level = scale * scores[noun]
+            ax.axhline(level, color="0.3", lw=1.0, ls="--", zorder=1)
+            ax.annotate(name, xy=(0.02, level), xycoords=("axes fraction", "data"),
+                        xytext=(0, 2), textcoords="offset points", ha="left", va="bottom",
+                        fontsize=8, color="0.3")
         ax.set_title(title)
         ax.set_xlabel("training step")
         ax.grid(alpha=0.3)
@@ -935,7 +945,7 @@ def plot_alignment(cfg, record_steps, align_agg, align_keys, save_to):
 
 
 def save_plot_data(cfg, record_steps, runs, agg, path=None,
-                   align_runs=None, align_agg=None):
+                   align_runs=None, align_agg=None, reference=None):
     """Save the arrays behind the figure to an .npz so it can be replotted later
     without retraining. Stores per-seed curves (runs), aggregated mean/std (agg),
     the x-axis (record_steps), and run metadata. When align_runs/align_agg are given
@@ -943,6 +953,8 @@ def save_plot_data(cfg, record_steps, runs, agg, path=None,
       align_runs__{rule}__{key}   (n_runs, n_points) per-seed cosines
       align_mean/std__{rule}__{key}   (n_points,) across-seed mean/std
       align_keys                  the ordered weight-key list (for replotting)
+    A non-empty `reference` (see held_out_reference) is stored as reference_names,
+    reference_accuracy and reference_loss, one entry per reference predictor.
     Use replot_from_npz() to reload."""
     path = path or data_path(cfg)
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -995,6 +1007,11 @@ def save_plot_data(cfg, record_steps, runs, agg, path=None,
                     akeys.append(k)
         out["align_keys"] = np.asarray(akeys)
         out["align_rules"] = np.asarray(list(align_agg.keys()))
+    if reference:
+        out["reference_names"] = np.asarray(list(reference))
+        for field in ("accuracy", "loss"):
+            out[f"reference_{field}"] = np.asarray(
+                [scores[field] for scores in reference.values()], dtype=float)
     np.savez(path, **out)
     print(f"Saved plot data: {path}")
 
@@ -1132,9 +1149,27 @@ def replot_from_npz(cfg, npz_path, save_to=None):
         cfg_for_plot.metric = str(d["metric"])
     if "acc_label" in d.files:
         cfg_for_plot.acc_label = str(d["acc_label"])
+    reference = {}
+    if "reference_names" in d.files:
+        reference = {str(name): {"accuracy": float(accuracy), "loss": float(loss)}
+                     for name, accuracy, loss in zip(
+                         d["reference_names"], d["reference_accuracy"], d["reference_loss"])}
     save_to = save_to or (os.path.splitext(str(npz_path))[0] + "_replot.png")
-    plot(cfg_for_plot, record_steps, agg, rules, suffix, save_to)
+    plot(cfg_for_plot, record_steps, agg, rules, suffix, save_to, reference=reference)
     return save_to
+
+
+def held_out_reference(cfg):
+    """Scores of the fixed predictors a task defines on its own held-out set, as
+    {name: {'accuracy': .., 'loss': ..}}, in the task's order. The repeat/alternate
+    tasks define two (the latest transition alone and the optimal filter); a task
+    without a `reference` method gives {}. The held-out set is the one run_seed
+    builds, so the numbers are directly comparable with the validation columns."""
+    task = cfg.task if cfg.task is not None else tasks.make_task(cfg.ruleset)
+    if not hasattr(task, "reference"):
+        return {}
+    task_params, train_params, _ = task.init_params(*cfg.build_params())
+    return task.reference(task_params, train_params)
 
 
 def run_experiment(cfg):
@@ -1163,6 +1198,14 @@ def run_experiment(cfg):
           f"  input_mode: {getattr(cfg, 'input_mode', 'match')}"
           f"{f'  learning_signal: {cfg.learning_signal}' if getattr(cfg, 'learning_signal', 'global') != 'global' else ''}"
           f"{f' (alpha={cfg.local_signal_alpha:g})' if getattr(cfg, 'learning_signal', 'global') == 'mixed' else ''}\n")
+    # The scale a task's scores are read on, when it defines one (same held-out set
+    # as the validation columns below).
+    reference = held_out_reference(cfg)
+    if reference:
+        print("Reference predictors on the held-out set:")
+        for name, scores in reference.items():
+            print(f"  {name:<18} accuracy {scores['accuracy']:.3f}   loss {scores['loss']:.3e}")
+        print()
 
     record_steps = list(range(0, cfg.n_datasets, cfg.log_every))
     if record_steps[-1] != cfg.n_datasets - 1:
@@ -1204,7 +1247,7 @@ def run_experiment(cfg):
                                "std": np.nanstd(arr, axis=0)}
 
     save_plot_data(cfg, record_steps, runs, agg, align_runs=align_runs,
-                   align_agg=align_agg)
+                   align_agg=align_agg, reference=reference)
     if not cfg.run_id:
         save_config(cfg)   # legacy config beside the figure; compact runs save at startup
     # Append notes to the figure title only when the feature is on / non-default, so
@@ -1227,7 +1270,7 @@ def run_experiment(cfg):
                    + (f" (alpha={cfg.local_signal_alpha:g})" if cfg.learning_signal == "mixed" else ""))
     plot(cfg, record_steps, agg, cfg.rules_to_run,
          f"(mean ± std over {cfg.n_runs} runs, {arch_suffix(cfg)}{act_note}{inorm_note}{mpnorm_note}{routing_note}{resid_note}{xl_note}{inmode_note}{signal_note})",
-         fig_path(cfg))
+         fig_path(cfg), reference=reference)
 
     # Gradient-alignment-vs-BPTT figure (only when the diagnostic produced data).
     if align_agg:

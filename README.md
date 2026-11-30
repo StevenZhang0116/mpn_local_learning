@@ -36,9 +36,9 @@ Readout gradients are always exact. `--mp-type mult` (default) uses
 - `scripts/training/` — `train_mpn.py`, `train_rnn.py`, `train_gru.py` (lockstep
   BPTT-vs-local over N seeds) and `train_common.py` (shared train/plot machinery).
 - `scripts/tasks/` — the task adapters: `tasks.py` (registry, ring tasks, sequential
-  MNIST), `adding_tasks.py`, `associative_recall_tasks.py` and
-  `nonlinear_system_tasks.py`; `illustrations/` holds the scripts that draw a task
-  and the figures they write.
+  MNIST), `adding_tasks.py`, `associative_recall_tasks.py`,
+  `nonlinear_system_tasks.py` and `repeat_alternate_tasks.py`; `illustrations/` holds
+  the scripts that draw a task and the figures they write.
 - `scripts/analysis/` — analyses that train: `embedding_credit_paths.py` (which
   Hebbian writes must carry credit to the input embedding).
 - `notebooks/` — standalone analysis scripts (trained-network figures, gradient and
@@ -72,8 +72,9 @@ Install the dependencies with `pip install -r requirements.txt`.
 
 `--task` takes a ring-task name (`delaygo`, `contextdelaydm1`, …), `seqmnist` /
 `seqmnist_pixel`, `adding` / `adding_L<len>_m<marks>`, `twohop` /
-`twohop_K<symbols>_d<delay>`, or `wh_mid` / `wh_out` (nonlinear system
-identification). `--hidden` sets the MP
+`twohop_K<symbols>_d<delay>`, `wh_mid` / `wh_out` (nonlinear system
+identification), or `repalt_sym` / `repalt_trans` (a hidden state inferred from
+repeats and alternations). `--hidden` sets the MP
 stack (one width per MP layer). `--activation` sets the activation of the input
 embedding and the MP layers (`tanh` by default; `relu`, `softplus`, `sigmoid`,
 `linear`). Every rule in a command starts from the same
@@ -170,6 +171,11 @@ For `twohop` tasks the training log reports one-hop and two-hop validation
 accuracy at each recorded step. The plot-data file includes
 `runs__<rule>__valid_one_hop` and `runs__<rule>__valid_two_hop`, indexed
 by seed and recorded step, plus the corresponding `mean__` and `std__` curves.
+
+For the `repalt_sym` / `repalt_trans` tasks the log and the figure carry two
+reference levels, scored on the run's held-out set: the latest transition alone and
+the optimal filter. See
+[docs/training_and_outputs.md](docs/training_and_outputs.md#repeat-or-alternate-inferring-a-hidden-state).
 
 ```bash
 python scripts/training/train_mpn.py --net dmpn --task wh_mid --hidden 16 16 \

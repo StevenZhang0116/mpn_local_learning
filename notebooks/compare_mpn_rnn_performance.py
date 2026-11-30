@@ -167,7 +167,7 @@ SOURCES = [
 ]
 
 # The plotted metric follows the .npz: 'accuracy' -> percent, linear 0-110 y;
-# 'loss' -> masked-MSE, log y (matches train_common.plot).
+# 'loss' -> the task's loss, log y (matches train_common.plot).
 is_loss = (METRIC == "loss")
 scale = 1.0 if is_loss else 100.0
 noun = "loss" if is_loss else "accuracy"
