@@ -5,49 +5,54 @@ fixed_random_top1 with equal widths is a set of independent chains: train them d
 
 With --mp-input-routing fixed_random_top1 and equal layer widths, every MP unit reads one
 unit of the layer below and the assignment is a permutation. A deep MPN with an embedding
-and two MP layers of width N is then N separate scalar chains, mixed only by the dense
-embedding in front and the linear readout behind:
+and L MP layers of width N is then N separate scalar chains of L synapses, mixed only by
+the dense embedding in front and the linear readout behind:
 
-    x(t)  = tanh(e . u(t) + beta)                    the chain's embedding unit
-    a1(t) = tanh(w1 (1 + m1(t-1)) x(t)  + b1)        first MP layer, one synapse
-    a2(t) = tanh(w2 (1 + m2(t-1)) a1(t) + b2)        second MP layer, one synapse
-    m1(t) = clip(lam m1(t-1) + eta a1(t) x(t),  -1, 1)
-    m2(t) = clip(lam m2(t-1) + eta a2(t) a1(t), -1, 1)
-    logits = V a2(T)                                 at the last step, no output bias
+    a_0(t) = tanh(e . u(t) + beta)                           the chain's embedding unit
+    a_l(t) = tanh(w_l (1 + m_l(t-1)) a_(l-1)(t) + b_l)       MP layer l = 1..L, one synapse
+    m_l(t) = clip(lam m_l(t-1) + eta a_l(t) a_(l-1)(t), -1, 1)
+    logits = V a_L(T)                                        at the last step, no output bias
 
-A trial then costs N numbers per step instead of the network's N x N modulation matrices,
-so two-hop recall can be trained for hundreds of thousands of steps at many widths at
-once. BPTT only (autograd through the chains); the local rules are not implemented here.
+A trial then costs L N numbers per step instead of the network's L modulation matrices of
+N x N, so two-hop recall can be trained for hundreds of thousands of steps at many widths
+at once. scripts/analysis/illustrations/top1_chains.png draws the equivalence for L = 2.
 
     check     the chains against the network train_mpn.py builds, or against a saved one:
-              final-step logits, loss and every BPTT gradient on one batch
+              final-step logits, loss and every gradient of every rule on one batch
     train     several independent networks ("blocks") on one stream of batches
     summary   per block of a run: from which step one-hop and two-hop accuracy hold
     tuning    over a run's snapshots: how the chains' tuning to the answer grows
     readout   one snapshot: where the answer sits, by taking chains out of the readout
 
     python scripts/analysis/top1_chains.py check
+    python scripts/analysis/top1_chains.py check --layers 3
     python scripts/analysis/top1_chains.py train --symbols 5 --widths 64 256 256 1024c256 \\
-        --steps 100000 --snap-every 10000 --tag K5
-    python scripts/analysis/top1_chains.py summary K5
-    python scripts/analysis/top1_chains.py tuning K5 --blocks 1 3
-    python scripts/analysis/top1_chains.py readout K5 --block 3 --step 100000
+        --rules bptt local_direct local_diag_rflo --steps 100000 --snap-every 10000 --tag demo
+    python scripts/analysis/top1_chains.py summary demo
+    python scripts/analysis/top1_chains.py tuning demo --blocks 1 3
+    python scripts/analysis/top1_chains.py readout demo --block 3 --step 100000
 
 `train` follows REFERENCE below, the train_mpn.py command of the saved runs: the same
 initial distributions, Adam at 1e-3, batch 128, gradient-norm clip 10, eta 0.3, lam 0.99,
-float32. Every block has its own readout, loss, clip and Adam state, so the blocks do not
-interact; they share the training batches and the held-out set. A width written 1024c256
-is a block of 1024 chains whose per-chain initial scales (embedding weights, embedding
-bias and both MP biases, which all shrink with the width in train_mpn.py) are those of a
-width-256 network. A plain 1024 uses the scales of width 1024.
+float32. --layers sets the number of MP layers of every block (default 2, as in the saved
+runs). --rules takes bptt, local_direct and local_diag_rflo as that command defines them
+(--input-mode exact, --local-bias-mode exact, --cross-layer-steps 0, the global
+exact_spatial signal); chain_gradients says what each one is for a chain. There is one
+block per rule and width. Every block has its own readout, loss, clip and Adam state, so
+the blocks do not interact. They share the training batches and the held-out set, and
+the blocks of one width start from the same parameters under every rule. A width written
+1024c256 is a block of 1024 chains whose per-chain initial scales (embedding weights,
+embedding bias and the MP biases, which all shrink with the width in train_mpn.py) are
+those of a width-256 network. A plain 1024 uses the scales of width 1024.
 
 Outputs go to scripts/analysis/top1_chains/ (or --output-dir), named after --tag:
 <tag>.json (the setting), <tag>.log, <tag>_metrics.tsv (one row per logged step and
 block), <tag>_step<step>.pt (parameters) and <tag>_resume.pt (state for --resume). A
 tag that already has files there is not overwritten: `train` then needs --resume or
 another --tag. A resumed run logs to <tag>_<pid>.log. `tuning` and `readout` log what
-they print, to <tag>_tuning_<time>_<pid>.log and <tag>_readout_<time>_<pid>.log. The
-results of the runs kept there are in docs/fixed_random_top1_twohop.md.
+they print, to <tag>_tuning_<time>_<pid>.log and <tag>_readout_<time>_<pid>.log. Blocks
+are numbered rule by rule, each rule in the order of --widths. The results of the runs
+kept there are in docs/fixed_random_top1_twohop.md.
 """
 import argparse
 import json
@@ -86,9 +91,9 @@ REFERENCE = (
     "--runs 1"
 ).split()
 ETA, LAM, CLIP = 0.3, 0.99, 10.0      # --eta, --lam and train_mpn.py's gradient-norm clip
+RULES = ("bptt", "local_direct", "local_diag_rflo")
 
-NAMES = ("e", "beta", "w1", "b1", "w2", "b2", "V")    # one row per chain; V is (symbols, chains)
-COLUMNS = ("step", "minutes", "block", "spec", "width", "acc_1hop", "acc_2hop",
+COLUMNS = ("step", "minutes", "block", "rule", "spec", "width", "acc_1hop", "acc_2hop",
            "ce_1hop", "ce_2hop", "eA", "eB", "eC")
 PARTS = ("A", "B", "C", "AB", "AC", "BC", "ABC", "total")
 VALID_SEED, EVAL_CHUNK, RESUME_EVERY = 1234, 512, 5000
@@ -96,57 +101,120 @@ TOLERANCE = 1e-9                      # of `check`, in float64
 
 
 # ── the chain model ──────────────────────────────────────────────────────────────────
-def final_activity(P, X, eta=ETA, lam=LAM):
-    """a2 at the last step, (trials, chains), for inputs X of shape (trials, steps,
-    3 * symbols). The modulations start at zero and every step reads them as the step
-    before left them. torch.clamp has the value and the derivative of the network's
-    hard bound."""
+def names(layers):
+    """The parameters of chains with `layers` MP layers, in the order they are stored:
+    the embedding (e, beta), w<l> and b<l> of MP layer l = 1..layers, and the readout V.
+    Each has one row per chain, except V, which is (symbols, chains)."""
+    return ("e", "beta", *(f"{kind}{l}" for l in range(1, layers + 1) for kind in "wb"), "V")
+
+
+def depth_of(P):
+    """The number of MP layers of the chain parameters P."""
+    return (len(P) - 3) // 2
+
+
+def last_step(P, X, eta=ETA, lam=LAM):
+    """(acts, m) at the last step for inputs X of shape (trials, steps, 3 * symbols).
+    acts[0] is the embedding output and acts[l] the activity of MP layer l; m[l - 1] is
+    the modulation of layer l as the step before left it, which is what the last step
+    reads. Each is (trials, chains). The modulations start at zero. torch.clamp has the
+    value and the derivative of the network's hard bound."""
+    layers = range(1, depth_of(P) + 1)
     xs = torch.tanh(X @ P["e"].T + P["beta"])
-    m1 = xs.new_zeros(xs.shape[0], xs.shape[-1])
-    m2 = torch.zeros_like(m1)
+    m = [xs.new_zeros(xs.shape[0], xs.shape[-1]) for _ in layers]
     last = xs.shape[1] - 1
     for t in range(last + 1):
-        x = xs[:, t]
-        a1 = torch.tanh(P["w1"] * (1 + m1) * x + P["b1"])
-        a2 = torch.tanh(P["w2"] * (1 + m2) * a1 + P["b2"])
+        acts = [xs[:, t]]
+        for l in layers:
+            acts.append(torch.tanh(P[f"w{l}"] * (1 + m[l - 1]) * acts[l - 1] + P[f"b{l}"]))
         if t < last:
-            m1 = torch.clamp(lam * m1 + eta * a1 * x, -1.0, 1.0)
-            m2 = torch.clamp(lam * m2 + eta * a2 * a1, -1.0, 1.0)
-    return a2
+            m = [torch.clamp(lam * m[l - 1] + eta * acts[l] * acts[l - 1], -1.0, 1.0) for l in layers]
+    return acts, m
+
+
+def final_activity(P, X, eta=ETA, lam=LAM):
+    """The top MP layer's activity at the last step, (trials, chains)."""
+    return last_step(P, X, eta, lam)[0][-1]
+
+
+def chain_gradients(P, X, loss, direct=None, rflo=None, eta=ETA, lam=LAM):
+    """{name: gradient} of `loss`, a function of the top layer's final activity, for the
+    chain parameters P, each chain by its own rule. `direct` and `rflo` are boolean masks
+    over the chains (None: no such chain); every other chain uses BPTT.
+
+    With the loss at the last step only, the three rules of REFERENCE agree on the
+    readout V, whose gradient is exact in each, and on the embedding (e, beta), which
+    --input-mode exact gives the BPTT gradient. They differ in the MP parameters:
+
+      bptt             autograd through the whole trial
+      local_diag_rflo  the top layer as BPTT: with one input per unit its diagonal
+                       eligibility is exact. Every layer below with its own history
+                       through its memory, but credited through the present weights
+                       w (1 + m) of the layers above alone, their memories held fixed:
+                       what its activity wrote into those memories earns nothing
+      local_direct     every layer through the last step alone, all memories held fixed
+    """
+    depth = depth_of(P)
+    order = names(depth)
+    acts, m = last_step(P, X, eta, lam)
+
+    def above(h, l):
+        """Layer l's activity h, carried through the layers above with fixed memories."""
+        for upper in range(l + 1, depth + 1):
+            h = torch.tanh(P[f"w{upper}"] * (1 + m[upper - 1].detach()) * h + P[f"b{upper}"])
+        return h
+
+    lower = range(1, depth) if rflo is not None else ()
+    grads = dict(zip(order, torch.autograd.grad(loss(acts[-1]), [P[name] for name in order],
+                                                retain_graph=len(lower) > 0)))
+    for l in lower:
+        mine = (f"w{l}", f"b{l}")
+        local = torch.autograd.grad(loss(above(acts[l], l)), [P[name] for name in mine],
+                                    retain_graph=l < depth - 1)
+        for name, value in zip(mine, local):
+            grads[name] = torch.where(rflo, value, grads[name])
+    if direct is not None:
+        mine = order[2:-1]
+        local = torch.autograd.grad(loss(above(acts[0].detach(), 0)), [P[name] for name in mine])
+        for name, value in zip(mine, local):
+            grads[name] = torch.where(direct, value, grads[name])
+    return grads
 
 
 def chain_index(net):
-    """(j, i, k) for a network with two MP layers under fixed_random_top1 and equal
-    widths: chain k ends in unit k of the second MP layer, which reads unit i[k] of the
-    first, which reads embedding unit j[k]."""
-    if len(net.mp_layers) != 2:
-        raise ValueError("the chain model is written for two MP layers")
-    first, second = net.mp_layers
-    for layer in (first, second):
-        if sorted(layer.routing_index.tolist()) != list(range(layer.n_input)):
+    """[units of the embedding, of MP layer 1, ..., of the top MP layer] on every chain,
+    for a network under fixed_random_top1 with equal widths: chain k ends in unit k of the
+    top MP layer, and each of its units reads the chain's unit one layer below. With two
+    MP layers this is (j, i, k)."""
+    if getattr(net, "mp_input_routing", None) != "fixed_random_top1":
+        raise ValueError("the chain model is written for --mp-input-routing fixed_random_top1")
+    layers = list(net.mp_layers)
+    index = [torch.arange(layers[-1].n_output)]
+    for layer in reversed(layers):
+        route = layer.routing_index.long()
+        if sorted(route.tolist()) != list(range(layer.n_input)):
             raise ValueError("every MP layer's routing must be a permutation: "
                              "fixed_random_top1 with equal widths")
-    k = torch.arange(second.n_output)
-    i = second.routing_index.long()
-    return first.routing_index.long()[i], i, k
+        index.insert(0, route[index[0]])
+    return index
 
 
 def chain_params(net):
-    """The network's routed entries, one row per chain: {name: tensor} over NAMES."""
-    j, i, k = chain_index(net)
-    first, second = net.mp_layers
-    P = dict(e=net.W_initial_linear.weight[j], beta=net.W_initial_linear.bias[j],
-             w1=first.W[i, j], b1=first.b[i], w2=second.W[k, i], b2=second.b[k],
-             V=net.W_output)
+    """The network's routed entries, one row per chain: {name: tensor} over names()."""
+    index = chain_index(net)
+    P = {"e": net.W_initial_linear.weight[index[0]], "beta": net.W_initial_linear.bias[index[0]]}
+    for l, layer in enumerate(net.mp_layers, start=1):
+        P[f"w{l}"], P[f"b{l}"] = layer.W[index[l], index[l - 1]], layer.b[index[l]]
+    P["V"] = net.W_output
     return {name: value.detach().clone() for name, value in P.items()}
 
 
-def reference_network(symbols, width, delay, seed=0, batch=32):
-    """(net, batch, loss_and_grad): the network train_mpn.py builds for REFERENCE at its
-    initial weights, in float64, one training batch and the task's loss, set up as in
-    train_common.run_seed."""
-    cfg = training_config(["--task", f"twohop_K{symbols}_d{delay}", "--hidden", str(width),
-                           str(width), *REFERENCE, "--seed", str(seed)])
+def reference_network(symbols, width, delay, seed=0, batch=32, layers=2):
+    """(net, batch, loss_and_grad): the network train_mpn.py builds for REFERENCE with
+    `layers` MP layers of one width, at its initial weights and in float64, one training
+    batch and the task's loss, set up as in train_common.run_seed."""
+    cfg = training_config(["--task", f"twohop_K{symbols}_d{delay}", "--net", "dmpn",
+                           "--hidden", *[str(width)] * layers, *REFERENCE, "--seed", str(seed)])
     np.random.seed(seed)
     torch.manual_seed(seed)
     task = cfg.task if cfg.task is not None else tasks.make_task(cfg.ruleset)
@@ -165,32 +233,59 @@ def saved_network(path, delay, seed=0, batch=32):
     return net, data, task.loss_and_grad
 
 
+def has_reference_rules(net):
+    """Whether the network's local rules are the ones chain_gradients implements."""
+    return (net.input_mode == "exact" and net.cross_layer_steps == 0
+            and net.learning_signal == "global" and net.feedback_mode == "exact_spatial"
+            and all(layer.local_bias_mode == "exact" and layer.rflo_trace_rho is None
+                    for layer in net.mp_layers))
+
+
 def check(net, batch, loss_and_grad):
     """{quantity: largest absolute difference} between the chain model and the network on
-    one batch: final-step logits, loss, every BPTT gradient on the routed entries, and the
-    largest gradient the network gives an MP weight that is not routed (the chain model
-    has none)."""
+    one batch: final-step logits, loss and, for every rule, each gradient on the routed
+    entries and the largest gradient the network gives an MP weight that is not routed
+    (the chain model has none). The local rules are compared when the network's own are
+    the ones of REFERENCE (has_reference_rules); otherwise BPTT alone."""
     inputs, labels, mask = batch
-    first, second = net.mp_layers
-    eta, lam = float(first.eta), float(first.lam)
-    if (float(second.eta), float(second.lam)) != (eta, lam):
-        raise ValueError("the chain model takes one eta and one lam for both MP layers")
-    j, i, k = chain_index(net)
-    P = {name: value.requires_grad_(True) for name, value in chain_params(net).items()}
-    logits = final_activity(P, inputs, eta, lam) @ P["V"].T + net.b_output
-    loss, _ = loss_and_grad(logits[:, None], labels[:, -1:], mask[:, -1:])
-    grads = dict(zip(NAMES, torch.autograd.grad(loss, [P[name] for name in NAMES])))
+    layers = list(net.mp_layers)
+    rates = {(float(layer.eta), float(layer.lam)) for layer in layers}
+    if len(rates) != 1:
+        raise ValueError("the chain model takes one eta and one lam for every MP layer")
+    (eta, lam), = rates
+    index = chain_index(net)
+    everyone = torch.ones(len(index[0]), dtype=torch.bool)
+    gaps, rule_of_net = {}, net.learning_rule
+    try:
+        for rule in (RULES if has_reference_rules(net) else RULES[:1]):
+            net.learning_rule = rule
+            ref = net.sequence_gradients(inputs, labels, mask, loss_and_grad=loss_and_grad)
+            P = {name: value.requires_grad_(True) for name, value in chain_params(net).items()}
 
-    ref = net.bptt_gradients(inputs, labels, mask, loss_and_grad=loss_and_grad)
-    routed = dict(e=ref["W_in"][j], beta=ref["b_in"][j], w1=ref["W"][i, j], b1=ref["b"][i],
-                  w2=ref["W1"][k, i], b2=ref["b1"][k], V=ref["W_output"])
-    gaps = {"final-step logits": (ref["outputs"][:, -1] - logits).abs().max(),
-            "loss": (ref["loss"] - loss).abs()}
-    gaps.update({f"d loss / d {name}": (routed[name] - grads[name]).abs().max() for name in NAMES})
-    for key, rows, columns in (("W", i, j), ("W1", k, i)):
-        stray = ref[key].clone()
-        stray[rows, columns] = 0.0
-        gaps[f"{key}, entries off the route"] = stray.abs().max()
+            def loss(a):
+                return loss_and_grad((a @ P["V"].T + net.b_output)[:, None], labels[:, -1:], mask[:, -1:])[0]
+
+            grads = chain_gradients(P, inputs, loss, direct=everyone if rule == "local_direct" else None,
+                                    rflo=everyone if rule == "local_diag_rflo" else None, eta=eta, lam=lam)
+            if rule == "bptt":
+                with torch.no_grad():
+                    a = final_activity(P, inputs, eta, lam)
+                    gaps["final-step logits"] = (ref["outputs"][:, -1] - (a @ P["V"].T + net.b_output)).abs().max()
+                    gaps["loss"] = (ref["loss"] - loss(a)).abs()
+            routed = {"e": ref["W_in"][index[0]], "beta": ref["b_in"][index[0]], "V": ref["W_output"]}
+            stray = {}
+            for l in range(1, len(layers) + 1):         # the network's keys: W, b, then W1, b1, ...
+                key = "" if l == 1 else str(l - 1)
+                routed[f"w{l}"] = ref[f"W{key}"][index[l], index[l - 1]]
+                routed[f"b{l}"] = ref[f"b{key}"][index[l]]
+                stray[f"W{key}"] = ref[f"W{key}"].clone()
+                stray[f"W{key}"][index[l], index[l - 1]] = 0.0
+            for name in names(len(layers)):
+                gaps[f"{rule}: d loss / d {name}"] = (routed[name] - grads[name]).abs().max()
+            for key, value in stray.items():
+                gaps[f"{rule}: {key}, entries off the route"] = value.abs().max()
+    finally:
+        net.learning_rule = rule_of_net
     return {name: float(gap) for name, gap in gaps.items()}
 
 
@@ -202,7 +297,18 @@ def parse_width(spec):
     return int(chains), int(scale or chains)
 
 
-def init_block(symbols, chains, rs, scale_width=None):
+def with_defaults(config):
+    """A run's setting, with the keys that runs made before --rules and --layers do not
+    have: they trained two MP layers by BPTT."""
+    return {"rules": ["bptt"], "layers": 2, **config}
+
+
+def block_layout(config):
+    """[(rule, width label, chains)] of a run: one block per rule and width, rule by rule."""
+    return [(rule, label, parse_width(label)[0]) for rule in config["rules"] for label in config["widths"]]
+
+
+def init_block(symbols, chains, rs, scale_width=None, layers=2):
     """Initial parameters of one block, drawn from `rs` with the distributions of a
     train_mpn.py network of width `scale_width` (default: `chains`): Xavier-uniform
     embedding and readout weights; MP weights Xavier-uniform times the active_fanin gain
@@ -212,18 +318,22 @@ def init_block(symbols, chains, rs, scale_width=None):
     embedding = math.sqrt(6.0 / (3 * symbols + width))
     readout = math.sqrt(6.0 / (chains + symbols))
     weight, bias = math.sqrt(3.0), 1 / math.sqrt(width)
-    return dict(
-        e=rs.uniform(-embedding, embedding, (chains, 3 * symbols)), beta=rs.normal(0, bias, chains),
-        w1=rs.uniform(-weight, weight, chains), b1=rs.normal(0, bias, chains),
-        w2=rs.uniform(-weight, weight, chains), b2=rs.normal(0, bias, chains),
-        V=rs.uniform(-readout, readout, (symbols, chains)))
+    block = {"e": rs.uniform(-embedding, embedding, (chains, 3 * symbols)), "beta": rs.normal(0, bias, chains)}
+    for l in range(1, layers + 1):
+        block[f"w{l}"] = rs.uniform(-weight, weight, chains)
+        block[f"b{l}"] = rs.normal(0, bias, chains)
+    block["V"] = rs.uniform(-readout, readout, (symbols, chains))
+    return block
 
 
 def initial_blocks(config):
-    """The blocks of a run at step 0, drawn one after another from RandomState(seed)."""
+    """The blocks of a run at step 0, in the order of block_layout. One draw per width
+    from RandomState(seed), repeated for every rule, so the rules start from the same
+    parameters."""
     rs = np.random.RandomState(config["seed"])
-    return [init_block(config["symbols"], chains, rs, scale)
-            for chains, scale in map(parse_width, config["widths"])]
+    drawn = [init_block(config["symbols"], chains, rs, scale, config["layers"])
+             for chains, scale in map(parse_width, config["widths"])]
+    return [block for _ in config["rules"] for block in drawn]
 
 
 def save_atomic(obj, path):
@@ -236,53 +346,62 @@ def train(config, out, tag, steps, device, log_every=1000, snap_every=0, resume=
     """Train the blocks of `config` up to `steps`. The parameters are saved every
     `snap_every` steps (0: never) and at the last step; with `resume`, training continues
     from <tag>_resume.pt."""
-    K, delay, labels = config["symbols"], config["delay"], config["widths"]
-    widths = [parse_width(label)[0] for label in labels]
+    K, delay, order = config["symbols"], config["delay"], names(config["layers"])
+    layout = block_layout(config)
+    widths = [chains for _, _, chains in layout]
+    per_rule = len(config["widths"])
     bounds = np.concatenate([[0], np.cumsum(widths)])
     block_id = torch.as_tensor(np.repeat(np.arange(len(widths)), widths), device=device)
+    rule_of_chain = np.repeat([rule for rule, _, _ in layout], widths)
+    direct, rflo = (torch.as_tensor(rule_of_chain == rule, device=device) if rule in config["rules"] else None
+                    for rule in ("local_direct", "local_diag_rflo"))
     drawn = initial_blocks(config)
     P = {}
-    for name in NAMES:
+    for name in order:
         joined = np.concatenate([block[name] for block in drawn], axis=1 if name == "V" else 0)
         P[name] = torch.as_tensor(joined, dtype=torch.float32, device=device).requires_grad_(True)
-    optimizer = torch.optim.Adam([P[name] for name in NAMES], lr=config["lr"])
+    optimizer = torch.optim.Adam([P[name] for name in order], lr=config["lr"])
     # the training batches: a stream of its own, so it does not depend on the widths
     data = np.random.RandomState(config["seed"] + 100003)
 
     out.mkdir(parents=True, exist_ok=True)
     metrics_path, resume_path = out / f"{tag}_metrics.tsv", out / f"{tag}_resume.pt"
-    start, minutes = 0, 0.0
+    start, minutes, columns = 0, 0.0, list(COLUMNS)
     if resume:
         state = torch.load(resume_path, map_location=device, weights_only=False)
-        if state["config"] != config:
+        if with_defaults(state["config"]) != config:
             raise SystemExit(f"{resume_path} holds another setting: {state['config']}")
         with torch.no_grad():
-            for name in NAMES:
+            for name in order:
                 P[name].copy_(state["params"][name])
         optimizer.load_state_dict(state["optimizer"])
         data.set_state(state["rng"])
         start, minutes = state["step"], state["minutes"]
-        # rows logged after the state was saved (an interrupted run) will be written again
+        # keep the file's own columns, and drop the rows logged after the state was saved
+        # (an interrupted run): they will be written again
         rows = metrics_path.read_text().splitlines()
+        columns = rows[0].split("\t")
         metrics_path.write_text("\n".join(
             [rows[0]] + [row for row in rows[1:] if int(row.split("\t")[0]) <= start]) + "\n")
     else:
         (out / f"{tag}.json").write_text(json.dumps(config, indent=2) + "\n")
-        metrics_path.write_text("\t".join(COLUMNS) + "\n")
+        metrics_path.write_text("\t".join(columns) + "\n")
 
     Xv, yv, info = two_hop_generator(config["valid"], K, delay,
                                      rng=np.random.RandomState(VALID_SEED), paired=True)
     Xv, yv = Xv.to(device), yv.to(device)
     two = torch.as_tensor(info["two_hop"], device=device)
-    print(f"{tag}: symbols={K} delay={delay} widths={labels} chains={int(bounds[-1])} "
-          f"batch={config['batch']} lr={config['lr']} p_two_hop={config['p_two_hop']} "
-          f"seed={config['seed']} steps {start}..{steps} device={device}", flush=True)
+    print(f"{tag}: symbols={K} delay={delay} layers={config['layers']} rules={config['rules']} "
+          f"widths={config['widths']} chains={int(bounds[-1])} batch={config['batch']} lr={config['lr']} "
+          f"p_two_hop={config['p_two_hop']} seed={config['seed']} steps {start}..{steps} "
+          f"device={device}", flush=True)
     print(f"per block: accuracy one-hop/two-hop on {len(yv)} held-out trials, then the two-hop "
           f"cross-entropy (uniform guess {math.log(K):.3f})", flush=True)
-    print("    step    min  " + "  ".join(f"{label:>17s}" for label in labels), flush=True)
+    print(f"    step    min  {'rule':<15s}  " + "  ".join(f"{label:>17s}" for label in config["widths"]),
+          flush=True)
 
-    def block_logits(a2):
-        return [a2[:, bounds[r]:bounds[r + 1]] @ P["V"][:, bounds[r]:bounds[r + 1]].T
+    def block_logits(a):
+        return [a[:, bounds[r]:bounds[r + 1]] @ P["V"][:, bounds[r]:bounds[r + 1]].T
                 for r in range(len(widths))]
 
     def evaluate():
@@ -307,12 +426,16 @@ def train(config, out, tag, steps, device, log_every=1000, snap_every=0, resume=
 
     def log(step, minutes):
         rows = evaluate()
-        print(f"{step:8d} {minutes:6.1f}  "
-              + "  ".join(f"{row[0]:.3f}/{row[1]:.3f} {row[3]:5.3f}" for row in rows), flush=True)
+        for n, rule in enumerate(config["rules"]):
+            lead = f"{step:8d} {minutes:6.1f}" if n == 0 else " " * 15
+            print(f"{lead}  {rule:<15s}  " + "  ".join(
+                f"{row[0]:.3f}/{row[1]:.3f} {row[3]:5.3f}" for row in rows[n * per_rule:(n + 1) * per_rule]),
+                flush=True)
         with open(metrics_path, "a") as handle:
             for r, row in enumerate(rows):
-                handle.write(f"{step}\t{minutes:.2f}\t{r}\t{labels[r]}\t{widths[r]}\t"
-                             + "\t".join(f"{value:.5f}" for value in row) + "\n")
+                record = dict(zip(COLUMNS, (step, f"{minutes:.2f}", r, *layout[r],
+                                            *(f"{value:.5f}" for value in row))))
+                handle.write("\t".join(str(record[column]) for column in columns) + "\n")
 
     began = time.time() - 60.0 * minutes
     for step in range(start, steps + 1):
@@ -321,35 +444,41 @@ def train(config, out, tag, steps, device, log_every=1000, snap_every=0, resume=
             log(step, (time.time() - began) / 60)
         if fresh and step > 0 and (step == steps or (snap_every and step % snap_every == 0)):
             save_atomic({"config": config, "step": step,
-                         "params": {name: P[name].detach().cpu() for name in NAMES}},
+                         "params": {name: P[name].detach().cpu() for name in order}},
                         out / f"{tag}_step{step:07d}.pt")
         if step == steps:
             break
         X, y, _ = two_hop_generator(config["batch"], K, delay, config["p_two_hop"], rng=data)
         y = y.to(device)
-        loss = sum(F.cross_entropy(logits, y) for logits in block_logits(final_activity(P, X.to(device))))
-        optimizer.zero_grad(set_to_none=True)
-        loss.backward()
+
+        def loss(a):
+            return sum(F.cross_entropy(logits, y) for logits in block_logits(a))
+
+        grads = chain_gradients(P, X.to(device), loss, direct, rflo)
         with torch.no_grad():                         # clip every block's gradient on its own
-            per_chain = (P["e"].grad.square().sum(1) + P["V"].grad.square().sum(0)
-                         + sum(P[name].grad.square() for name in ("beta", "w1", "b1", "w2", "b2")))
+            per_chain = (grads["e"].square().sum(1) + grads["V"].square().sum(0)
+                         + sum(grads[name].square() for name in order[1:-1]))
             norm = torch.zeros(len(widths), device=device).index_add_(0, block_id, per_chain).sqrt()
             scale = (CLIP / (norm + 1e-6)).clamp(max=1.0)[block_id]
-            for name, value in P.items():
-                value.grad.mul_(scale if name == "V" else (scale[:, None] if name == "e" else scale))
+            for name in order:
+                P[name].grad = grads[name] * (scale[:, None] if name == "e" else scale)
         optimizer.step()
         if (step + 1) % RESUME_EVERY == 0 or step + 1 == steps:
             save_atomic({"config": config, "step": step + 1, "minutes": (time.time() - began) / 60,
-                         "params": {name: P[name].detach().cpu() for name in NAMES},
+                         "params": {name: P[name].detach().cpu() for name in order},
                          "optimizer": optimizer.state_dict(), "rng": data.get_state()}, resume_path)
     print(f"done: {tag}", flush=True)
 
 
 # ── summary of a run ─────────────────────────────────────────────────────────────────
+def load_config(out, tag):
+    return with_defaults(json.loads((out / f"{tag}.json").read_text()))
+
+
 def load_run(out, tag):
-    """(config, blocks): the setting of a run and, per block, its width label and one
-    array per metric over the logged steps."""
-    config = json.loads((out / f"{tag}.json").read_text())
+    """(config, blocks): the setting of a run and, per block, its rule, its width label
+    and one array per metric over the logged steps."""
+    config = load_config(out, tag)
     lines = (out / f"{tag}_metrics.tsv").read_text().splitlines()
     head = lines[0].split("\t")
     per_block = {}
@@ -359,9 +488,9 @@ def load_run(out, tag):
     blocks = []
     for r in sorted(per_block):
         rows = per_block[r]
-        block = {"spec": rows[0]["spec"]}
+        block = {"spec": rows[0]["spec"], "rule": rows[0].get("rule", "bptt")}
         for key in head:
-            if key not in ("block", "spec", "width"):
+            if key not in ("block", "rule", "spec", "width"):
                 block[key] = np.array([float(row[key]) for row in rows])
         blocks.append(block)
     return config, blocks
@@ -389,28 +518,32 @@ def summary(out, tag, curve=0):
     def cell(step):
         return f"{step:>10d}" if step is not None else f"{'-':>10s}"
 
-    print(f"\n{tag}: symbols={K}, logged to step {int(steps[-1])} ({blocks[0]['minutes'][-1]:.0f} min); "
-          f"chance {chance:.3f}, clear of chance above {clear:.3f}; (K-1)^3 = {(K - 1) ** 3}")
-    print(f"{'block':>10s} {'1hop>=.99':>10s} {'2hop clear':>10s} {'2hop>=.5':>10s} {'2hop>=.9':>10s} | "
-          f"{'1hop':>6s} {'2hop':>6s} {'best2':>6s} {'ce_2hop':>7s} {'|e_A|':>6s} {'|e_B|':>6s}")
+    print(f"\n{tag}: symbols={K}, layers={config['layers']}, logged to step {int(steps[-1])} "
+          f"({blocks[0]['minutes'][-1]:.0f} min); chance {chance:.3f}, clear of chance above {clear:.3f}; "
+          f"(K-1)^3 = {(K - 1) ** 3}")
+    print(f"{'rule':<15s} {'block':>10s} {'1hop>=.99':>10s} {'2hop clear':>10s} {'2hop>=.5':>10s} "
+          f"{'2hop>=.9':>10s} | {'1hop':>6s} {'2hop':>6s} {'best2':>6s} {'ce_2hop':>7s} {'|e_A|':>6s} {'|e_B|':>6s}")
     for block in blocks:
         one, two = block["acc_1hop"], block["acc_2hop"]
-        print(f"{block['spec']:>10s} {cell(stays(steps, one >= 0.99))} {cell(stays(steps, two > clear))} "
-              f"{cell(stays(steps, two >= 0.5))} {cell(stays(steps, two >= 0.9))} | "
+        print(f"{block['rule']:<15s} {block['spec']:>10s} {cell(stays(steps, one >= 0.99))} "
+              f"{cell(stays(steps, two > clear))} {cell(stays(steps, two >= 0.5))} "
+              f"{cell(stays(steps, two >= 0.9))} | "
               f"{one[-5:].mean():6.3f} {two[-5:].mean():6.3f} {two.max():6.3f} "
               f"{block['ce_2hop'][-5:].mean():7.3f} {block['eA'][-5:].mean():6.3f} {block['eB'][-5:].mean():6.3f}")
     if curve:
         picked = np.unique(np.linspace(0, len(steps) - 1, curve).round().astype(int))
-        print("two-hop accuracy over training")
-        print(f"{'step':>10s} " + " ".join(f"{block['spec']:>8s}" for block in blocks))
-        for index in picked:
-            print(f"{int(steps[index]):>10d} " + " ".join(f"{block['acc_2hop'][index]:8.3f}" for block in blocks))
+        for rule in config["rules"]:
+            mine = [block for block in blocks if block["rule"] == rule]
+            print(f"two-hop accuracy over training, {rule}")
+            print(f"{'step':>10s} " + " ".join(f"{block['spec']:>8s}" for block in mine))
+            for index in picked:
+                print(f"{int(steps[index]):>10d} " + " ".join(f"{block['acc_2hop'][index]:8.3f}" for block in mine))
 
 
 # ── what the chains of a snapshot are tuned to ───────────────────────────────────────
 def block_params(snapshot, r):
     """The float32 parameters of block r of a snapshot."""
-    widths = [parse_width(label)[0] for label in snapshot["config"]["widths"]]
+    widths = [chains for _, _, chains in block_layout(with_defaults(snapshot["config"]))]
     lo, hi = sum(widths[:r]), sum(widths[:r + 1])
     return {name: (value[:, lo:hi] if name == "V" else value[lo:hi]).float()
             for name, value in snapshot["params"].items()}
@@ -435,11 +568,12 @@ def activity(P, X, config, device, chunk=8192):
 
 
 def cv_tuning(a2, cell, K, generator):
-    """Split every chain's tuning to the queried triple into parts. a2: (trials, chains);
-    cell: (trials,) index (a * K + b) * K + c. Returns {part: (chains,) variance} over
-    PARTS: the main effects A, B and C, the two-way parts AB, AC and BC, the three-way
-    part ABC and the total. Each is the product of two estimates, the cell means of two
-    random halves of the trials, so trial-to-trial noise averages to zero.
+    """Split every chain's tuning to the queried triple into parts. a2: (trials, chains),
+    the top layer's final activity; cell: (trials,) index (a * K + b) * K + c. Returns
+    {part: (chains,) variance} over PARTS: the main effects A, B and C, the two-way parts
+    AB, AC and BC, the three-way part ABC and the total. Each is the product of two
+    estimates, the cell means of two random halves of the trials, so trial-to-trial noise
+    averages to zero.
 
     C, the main effect of the answer, is how much a chain's mean activity differs between
     answers. It is the only part a linear readout can use for the two-hop answer, and it
@@ -474,15 +608,15 @@ def tuning(out, tag, blocks, steps, n_trials, device):
     answer part and the three-way part of the chains' tuning (summed over chains, and the
     number of chains above 1e-4 and 1e-3), the total, and the mean |embedding weight| on
     the A symbols."""
-    config = json.loads((out / f"{tag}.json").read_text())
-    K = config["symbols"]
+    config = load_config(out, tag)
+    K, layout = config["symbols"], block_layout(config)
     if not steps:
         steps = sorted(int(path.stem.rsplit("step", 1)[1]) for path in out.glob(f"{tag}_step*.pt"))
     X, target, cell = trials(config, n_trials, True, seed=77)
     print(f"{tag}: symbols={K}, {n_trials} two-hop trials, about {n_trials // K ** 3} per queried "
           f"triple; chance {1 / K:.3f}")
-    for r in (range(len(config["widths"])) if blocks is None else blocks):
-        print(f"block {r}: width {config['widths'][r]}")
+    for r in (range(len(layout)) if blocks is None else blocks):
+        print(f"block {r}: {layout[r][0]}, width {layout[r][1]}")
         print(f"{'step':>8s} {'two-hop':>8s} {'answer chains':>14s} {'answer var':>11s} {'3-way chains':>13s} "
               f"{'3-way var':>10s} {'total var':>10s} {'|e_A|':>6s}")
         for step in steps:
@@ -509,8 +643,8 @@ def readout(out, tag, r, step, n_trials, device, draws=20):
     mean of `draws`) or when only the largest are kept; and whether the chains that carry
     the answer could be told apart by the size of their initial parameters."""
     snapshot = torch.load(out / f"{tag}_step{step:07d}.pt", weights_only=False)
-    config = snapshot["config"]
-    K = config["symbols"]
+    config = with_defaults(snapshot["config"])
+    K, (rule, label, _) = config["symbols"], block_layout(config)[r]
     P = block_params(snapshot, r)
     P0 = {name: torch.as_tensor(value, dtype=torch.float32) for name, value in initial_blocks(config)[r].items()}
     N = P["w1"].numel()
@@ -530,7 +664,7 @@ def readout(out, tag, r, step, n_trials, device, draws=20):
 
     everyone = torch.ones(N, dtype=torch.bool)
     total = float(v["total"].sum())
-    print(f"{tag} block {r} (width {config['widths'][r]}), step {step}: symbols={K}, chance {1 / K:.3f}; "
+    print(f"{tag} block {r} ({rule}, width {label}), step {step}: symbols={K}, chance {1 / K:.3f}; "
           f"all {N} chains in the readout: two-hop/one-hop {show(accuracies(everyone))}")
     print("variance of the final activity across queried triples, summed over chains; share of the total")
     print("   " + "   ".join(f"{key} {float(v[key].sum()):.4f} ({float(v[key].sum()) / total:.1%})" for key in PARTS[:-1])
@@ -551,11 +685,13 @@ def readout(out, tag, r, step, n_trials, device, draws=20):
             random.append(accuracies(keep))
         print(f"{n:>6d} {show(accuracies(~top)):>25s} {show(np.mean(random, axis=0)):>13s} {show(accuracies(top)):>26s}")
 
+    layers = range(1, config["layers"] + 1)
+
     def sizes(Q):
         e = Q["e"]
-        return {"|w1|": Q["w1"].abs(), "|w2|": Q["w2"].abs(), "|e_A|": e[:, :K].norm(dim=1),
-                "|e_B|": e[:, K:2 * K].norm(dim=1), "|e_C|": e[:, 2 * K:].norm(dim=1),
-                "|beta|": Q["beta"].abs(), "|b1|": Q["b1"].abs(), "|b2|": Q["b2"].abs()}
+        return {**{f"|w{l}|": Q[f"w{l}"].abs() for l in layers},
+                "|e_A|": e[:, :K].norm(dim=1), "|e_B|": e[:, K:2 * K].norm(dim=1), "|e_C|": e[:, 2 * K:].norm(dim=1),
+                "|beta|": Q["beta"].abs(), **{f"|b{l}|": Q[f"b{l}"].abs() for l in layers}}
 
     before, now = sizes(P0), sizes(P)
     answer = v["C"].float()
@@ -565,7 +701,7 @@ def readout(out, tag, r, step, n_trials, device, draws=20):
     for name in before:
         print(f"{name:>8s} {rank_correlation(answer, before[name]):>10.3f} {rank_correlation(answer, now[name]):>7.3f}")
     print("share of the summed answer part in each quarter of the chains, by size at step 0 (smallest first)")
-    for name in ("|w1|", "|w2|"):
+    for name in (f"|w{l}|" for l in layers):
         quarter = torch.bucketize(before[name], torch.quantile(before[name], torch.tensor([0.25, 0.5, 0.75])))
         print(f"{name:>8s}  " + "  ".join(f"{float(v['C'][quarter == q].sum() / v['C'].sum()):.3f}" for q in range(4)))
 
@@ -584,23 +720,35 @@ def main(argv=None):
             sub.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
         return sub
 
+    def positive(text):
+        value = int(text)
+        if value < 1:
+            raise argparse.ArgumentTypeError("needs at least one MP layer")
+        return value
+
     sub = command("check", "compare the chain model with a network on one batch (float64, CPU)",
                   outputs=False, device=False)
     sub.add_argument("--symbols", type=int, default=8, help="symbols per set, K (default 8)")
     sub.add_argument("--width", type=int, default=256, help="width of the network to build (default 256)")
+    sub.add_argument("--layers", type=positive, default=2, help="MP layers of the network to build (default 2)")
     sub.add_argument("--delay", type=int, default=15, help="blank steps before the query (default 15)")
     sub.add_argument("--seed", type=int, default=0)
     sub.add_argument("--batch-size", type=int, default=32)
     sub.add_argument("--checkpoint", type=Path, default=None,
                      help="a network train_mpn.py saved, instead of building one "
-                          "(checkpoints/<run>/seed<seed>/bptt.pt); --symbols and --width are then its own")
+                          "(checkpoints/<run>/seed<seed>/bptt.pt); --symbols, --width and --layers "
+                          "are then its own")
 
     sub = command("train", "train several blocks of chains on two-hop recall")
     sub.add_argument("--symbols", type=int, default=8, help="symbols per set, K (default 8)")
     sub.add_argument("--delay", type=int, default=15, help="blank steps before the query (default 15)")
     sub.add_argument("--widths", nargs="+", default=["256"], metavar="WIDTH",
-                     help="one block per entry: a number of chains, or <chains>c<width> for the "
-                          "initial scales of another width (default: 256)")
+                     help="one block per entry and rule: a number of chains, or <chains>c<width> for "
+                          "the initial scales of another width (default: 256)")
+    sub.add_argument("--layers", type=positive, default=2,
+                     help="MP layers, the synapses in series on every chain (default 2)")
+    sub.add_argument("--rules", nargs="+", default=["bptt"], choices=RULES,
+                     help="the rules to train, each on its own copy of every block (default: bptt)")
     sub.add_argument("--steps", type=int, default=30000)
     sub.add_argument("--batch-size", type=int, default=128)
     sub.add_argument("--lr", type=float, default=1e-3)
@@ -635,22 +783,32 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.command == "check":
         if args.checkpoint is None:
-            network = reference_network(args.symbols, args.width, args.delay, args.seed, args.batch_size)
-            print(f"twohop_K{args.symbols}_d{args.delay}, width {args.width}, seed {args.seed}: the network "
-                  f"train_mpn.py builds, at its initial weights; {args.batch_size} trials")
+            network = reference_network(args.symbols, args.width, args.delay, args.seed, args.batch_size,
+                                        args.layers)
+            print(f"twohop_K{args.symbols}_d{args.delay}, layers={args.layers}, width {args.width}, "
+                  f"seed {args.seed}: the network train_mpn.py builds, at its initial weights; "
+                  f"{args.batch_size} trials")
         else:
             network = saved_network(args.checkpoint, args.delay, args.seed, args.batch_size)
-            print(f"{args.checkpoint}: twohop_K{network[0].n_output}_d{args.delay}, {args.batch_size} trials")
-        gaps = check(*network)
+            print(f"{args.checkpoint}: twohop_K{network[0].n_output}_d{args.delay}, "
+                  f"layers={len(network[0].mp_layers)}, {args.batch_size} trials")
+        if not has_reference_rules(network[0]):
+            print("  this network's local rules are not the ones of REFERENCE: BPTT only")
+        try:
+            gaps = check(*network)
+        except ValueError as error:           # not a network the chain model describes
+            raise SystemExit(str(error))
         for name, gap in gaps.items():
-            print(f"  {name:<28s} largest difference {gap:.1e}")
+            print(f"  {name:<44s} largest difference {gap:.1e}")
         if max(gaps.values()) > TOLERANCE:
             raise SystemExit(f"the chain model does not reproduce this network (tolerance {TOLERANCE:g})")
     elif args.command == "train":
         tag = args.tag or f"K{args.symbols}"
+        if len(set(args.rules)) != len(args.rules):
+            raise SystemExit("--rules names a rule twice")
         config = dict(symbols=args.symbols, delay=args.delay, widths=[str(width) for width in args.widths],
-                      seed=args.seed, batch=args.batch_size, lr=args.lr, p_two_hop=args.p_two_hop,
-                      valid=args.valid, eta=ETA, lam=LAM)
+                      layers=args.layers, rules=list(args.rules), seed=args.seed, batch=args.batch_size,
+                      lr=args.lr, p_two_hop=args.p_two_hop, valid=args.valid, eta=ETA, lam=LAM)
         on_file = sorted(path.name for path in args.output_dir.glob(f"{tag}[._]*"))
         if on_file and not args.resume:       # a second run would mix its files with these
             raise SystemExit(f"{args.output_dir} already holds a run tagged {tag} ({on_file[0]}, ...): "

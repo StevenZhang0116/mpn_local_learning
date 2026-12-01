@@ -41,7 +41,9 @@ Readout gradients are always exact. `--mp-type mult` (default) uses
   the scripts that draw a task and the figures they write.
 - `scripts/analysis/` — analyses that train: `embedding_credit_paths.py` (which
   Hebbian writes must carry credit to the input embedding) and `top1_chains.py` (a
-  `fixed_random_top1` network trained as the independent chains it is).
+  `fixed_random_top1` network trained as the independent chains it is);
+  `illustrations/` holds the script that draws such a network as its chains, and the
+  figure it writes.
 - `notebooks/` — standalone analysis scripts (trained-network figures, gradient and
   trace diagnostics, MPN-vs-RNN curves).
 - `tests/` — rule-correctness and integration tests; see [tests/README.md](tests/README.md).

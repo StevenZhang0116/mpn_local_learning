@@ -18,16 +18,19 @@ In short, for BPTT:
   128 within about 1000 steps (see "Other routings in the saved runs").
 
 The measurements come from `scripts/analysis/top1_chains.py`, which trains the routed
-network as the independent chains it is. It implements BPTT only, so nothing on this
-page is about the local rules. There is one stream of training batches per K. One
-section near the end reads saved `train_mpn.py` runs to place the other routings.
+network as the independent chains it is. Every chain run on this page is BPTT, so
+nothing here is about the local rules. The script can also train `local_direct` and
+`local_diag_rflo` (`--rules`), but no such run is recorded yet. There is one stream of
+training batches per K. One section near the end reads saved `train_mpn.py` runs to
+place the other routings.
 
 ## The network as independent chains
 
 With `fixed_random_top1` and equal layer widths, every MP unit reads one unit of the
-layer below and the assignment is a permutation. An embedding and two MP layers of
-width `N` are then `N` separate scalar chains. Only the dense embedding in front and the
-linear readout behind mix them:
+layer below and the assignment is a permutation. An embedding and `L` MP layers of
+width `N` are then `N` separate scalar chains of `L` synapses. Only the dense embedding
+in front and the linear readout behind mix them. Every run on this page has two MP
+layers, where a chain is:
 
 ```text
 x(t)  = tanh(e . u(t) + beta)                    the chain's embedding unit
@@ -38,16 +41,27 @@ m2(t) = clip(lam m2(t-1) + eta a2(t) a1(t), -1, 1)
 logits = V a2(T)                                 at the last step
 ```
 
+![A network of width 6 as built, and the same units reordered into six
+chains](../scripts/analysis/illustrations/top1_chains.png)
+
+The figure shows a network of width 6 twice: as built, and with its units reordered so
+that every chain sits on one row. One chain is drawn in ink in both panels. The wiring
+is read from a network `train_mpn.py` builds, by
+`scripts/analysis/illustrations/plot_top1_chains.py`.
+
 A chain sees the whole trial through one embedding unit and keeps two numbers of
 memory. Nothing looks a stored pair up by its content: "A_a went with B_b" and "B_b went
 with C_c" have to be combined inside single chains, and the readout adds the chains up.
 
-`top1_chains.py check` compares this model with a network on one batch, in float64. For
-the network `train_mpn.py` builds at K=8 and width 256, and for the saved BPTT networks
-of the K=8 run above and of the K=4 run at width 128, the final-step logits differ by at
-most 1.5e-14 and every BPTT gradient by at most 4e-15. The MP weights that are not
-routed get exactly zero gradient. `tests/test_top1_chains.py` repeats the comparison on
-a small network with the modulation bound active.
+`top1_chains.py check` compares this model with a network on one batch, in float64:
+the final-step logits, the loss, and every gradient under `bptt`, `local_direct` and
+`local_diag_rflo`. For the network `train_mpn.py` builds at K=8 and width 256, and for
+the saved networks of the K=8 run above and of the K=4 run at width 128 (the ones each
+of the three rules trained), nothing differs by more than 1.8e-14. The MP weights that
+are not routed get exactly zero gradient under every rule. The same holds with other
+numbers of MP layers: `check --layers 3` at K=8 and width 256 differs by 1.7e-16, and
+`tests/test_top1_chains.py` repeats the comparison on small networks of one to four MP
+layers with the modulation bound active.
 
 ## The runs
 
