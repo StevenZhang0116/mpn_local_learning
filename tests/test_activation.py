@@ -146,17 +146,19 @@ class TestActivation(unittest.TestCase):
         self.assertGreater((other['mp_layer1.b'] - ref['mp_layer1.b']).norm().item(), 1e-8)
 
     def test_top1_routing_equivalence_holds_for_every_activation(self):
-        # ReLU makes many inputs exactly zero, so the winner is often picked among ties.
-        for name in train_mpn.ACTIVATIONS:
-            for cross in (0, 1):
-                with self.subTest(activation=name, cross=cross):
-                    net, batch, loss_kw = build('twohop_K4_d2', name, cross=cross,
-                                                routing='top1_abs')
-                    diag = gradients(net, 'local_diag_rflo', batch, loss_kw)
-                    row = gradients(net, 'local_exact_rowlocal', batch, loss_kw)
-                    self.assertEqual(diag.keys(), row.keys())
-                    assert_same(self, diag, row, ('mp_layer1.W', 'mp_layer1.b',
-                                                 'mp_layer2.W', 'mp_layer2.b'))
+        # Every top-1 routing. Under top1_abs, ReLU makes many inputs exactly zero, so
+        # the winner is often picked among ties.
+        for routing in ('top1_abs', 'cyclic_top1', 'row_top1_abs', 'fixed_random_top1'):
+            for name in train_mpn.ACTIVATIONS:
+                for cross in (0, 1):
+                    with self.subTest(routing=routing, activation=name, cross=cross):
+                        net, batch, loss_kw = build('twohop_K4_d2', name, cross=cross,
+                                                    routing=routing)
+                        diag = gradients(net, 'local_diag_rflo', batch, loss_kw)
+                        row = gradients(net, 'local_exact_rowlocal', batch, loss_kw)
+                        self.assertEqual(diag.keys(), row.keys())
+                        assert_same(self, diag, row, ('mp_layer1.W', 'mp_layer1.b',
+                                                     'mp_layer2.W', 'mp_layer2.b'))
 
     def test_short_run_saves_and_restores_the_activation(self):
         rules = ['bptt', 'local_direct', 'local_diag_rflo', 'local_exact_rowlocal']

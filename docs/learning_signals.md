@@ -55,9 +55,10 @@ signal. They changed in October 2026; old runs used the previous column. The
 | `bptt` | full autograd gradient | full autograd gradient | full autograd gradient |
 
 `exact` is the default: both trace-based rules keep the exact row-local bias trace,
-so under `top1_abs` or `cyclic_top1` routing, with the RFLO trace-gain cap off (`--rflo-trace-rho`
-unset, the default), `local_diag_rflo` equals `local_exact_rowlocal` on biases as well
-as weights. `match` gives each rule its own level of locality, and `direct` drops the
+so under any top-1 routing (`top1_abs`, `cyclic_top1`, `row_top1_abs`,
+`fixed_random_top1`), with the RFLO trace-gain cap off (`--rflo-trace-rho` unset, the
+default), `local_diag_rflo` equals `local_exact_rowlocal` on biases as well as weights.
+`match` gives each rule its own level of locality, and `direct` drops the
 bias trace for both. `local_direct` and BPTT always keep their native bias updates,
 and the `--dfa` preset selects `direct`.
 

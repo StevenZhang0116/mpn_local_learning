@@ -40,7 +40,8 @@ Readout gradients are always exact. `--mp-type mult` (default) uses
   `nonlinear_system_tasks.py` and `repeat_alternate_tasks.py`; `illustrations/` holds
   the scripts that draw a task and the figures they write.
 - `scripts/analysis/` — analyses that train: `embedding_credit_paths.py` (which
-  Hebbian writes must carry credit to the input embedding).
+  Hebbian writes must carry credit to the input embedding) and `top1_chains.py` (a
+  `fixed_random_top1` network trained as the independent chains it is).
 - `notebooks/` — standalone analysis scripts (trained-network figures, gradient and
   trace diagnostics, MPN-vs-RNN curves).
 - `tests/` — rule-correctness and integration tests; see [tests/README.md](tests/README.md).
@@ -109,7 +110,11 @@ one-hop and two-hop accuracies on fresh trials are both 1/8 (12.5%).
 Training prints the trial length and actual MP input widths once when a
 fixed-length task satisfies this condition. Even when columns are revisited,
 the final query may still miss the pairings it needs. For two-hop performance
-comparisons, use `dense` or `top1_abs` with a BPTT baseline for each routing.
+comparisons, use another routing and train a BPTT baseline for each routing. The
+baseline itself depends on the routing: on `twohop_K8_d15` at width 128, BPTT learns
+both query kinds within 15000 steps under `dense` and stays at chance on two-hop under
+every other top-1 routing
+([docs/fixed_random_top1_twohop.md](docs/fixed_random_top1_twohop.md#other-routings-in-the-saved-runs)).
 
 With `--mp-input-routing row_top1_abs`, each postsynaptic neuron picks its own
 input channel. Row `i` selects the largest `gain[i,j] * abs(x[j])` after any RMS
@@ -143,6 +148,10 @@ the signed value of its assigned channel after optional RMS normalization and
 writes to the same plastic synapse. For example, in a 128-by-128 layer every
 channel has one reader, even if its current activity is zero. Stacking these
 permutations gives the MP branches one fixed input per neuron at every depth.
+With equal widths the stack is then a set of independent chains, one per unit.
+[docs/fixed_random_top1_twohop.md](docs/fixed_random_top1_twohop.md) measures what
+two-hop recall needs under this routing: training steps, number of chains and
+initial scale.
 
 All top-1 modes retain at most one input **per row** and step. Starting
 from zero sensitivity, a Hebbian write can update only the winning diagonal
@@ -196,3 +205,4 @@ python scripts/training/train_mpn.py --net dmpn --task wh_mid --hidden 16 16 \
 | Additive MPN equations and tests | [docs/additive_mpn.md](docs/additive_mpn.md) |
 | `--mp-input-norm rms`: equations, trace-gain measurements | [docs/mp_input_norm.md](docs/mp_input_norm.md) |
 | Analysis and diagnostic scripts in `notebooks/` and `scripts/analysis/` | [docs/analysis_scripts.md](docs/analysis_scripts.md) |
+| Two-hop recall under `fixed_random_top1`: steps, chains and initial scale, from chain-model runs | [docs/fixed_random_top1_twohop.md](docs/fixed_random_top1_twohop.md) |

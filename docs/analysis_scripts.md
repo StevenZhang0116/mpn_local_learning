@@ -278,3 +278,46 @@ Outputs go to `scripts/analysis/embedding_credit_paths/` (`--output-dir` overrid
 it): the console log, an `.npz` with every curve per condition, rule and seed, and a
 figure with one panel per query kind and rule. The reference setting needs a GPU; on
 a V100 one step for the two local rules takes about 0.35 s.
+
+## `fixed_random_top1` as independent chains
+
+```bash
+python scripts/analysis/top1_chains.py check       # the chains against the network train_mpn.py builds
+python scripts/analysis/top1_chains.py train --symbols 5 --widths 64 256 256 1024c256 \
+    --steps 100000 --snap-every 10000 --tag K5
+python scripts/analysis/top1_chains.py summary K5
+python scripts/analysis/top1_chains.py tuning K5 --blocks 1 3
+python scripts/analysis/top1_chains.py readout K5 --block 3 --step 100000
+```
+
+This one trains too, but not through `train_mpn.py`. With `fixed_random_top1` and equal
+widths, a deep MPN with two MP layers is `N` independent scalar chains between the
+embedding and the readout (equations in
+[fixed_random_top1_twohop.md](fixed_random_top1_twohop.md)). The script trains those
+chains directly on two-hop recall. A trial then costs `N` numbers per step instead of
+two `N x N` modulation matrices: 20 to 50 ms per training step on an A100 for 2600 to
+10000 chains in total. BPTT only.
+
+| Command | What it does |
+|---|---|
+| `check` | Builds the network `train_mpn.py` builds for the reference command, or loads `--checkpoint`, and compares final-step logits, loss and every BPTT gradient with the chain model on one batch, in float64 on the CPU. Exits non-zero above 1e-9. |
+| `train` | Trains one block per `--widths` entry on one stream of batches. Every block has its own readout, loss, gradient clip and Adam state. `1024c256` gives 1024 chains the initial scales of a width-256 network. |
+| `summary TAG ...` | Per block: the step from which one-hop holds 0.99 and two-hop holds clear of chance, 0.5 and 0.9, each for three logged steps in a row, and the means of the last five logged steps. `--curve N` adds two-hop accuracy at N logged steps. |
+| `tuning TAG` | Over a run's snapshots: two-hop accuracy and how much of the chains' activity follows the answer. |
+| `readout TAG --block I --step S` | One snapshot: the parts of the chains' tuning, accuracy with chains taken out of the readout, and the relation to the initial parameters. |
+
+`train` re-implements the setting of the saved `fixed_random_top1` two-hop runs
+(`REFERENCE` at the top of the script): the initial distributions, Adam at 1e-3, batch
+128, clip 10, `--eta 0.3 --lam 0.99`, float32. `--symbols`, `--delay`, `--seed`,
+`--batch-size`, `--lr` and `--p-two-hop` change the task and the optimizer. The routing,
+the two MP layers and the plasticity settings are fixed. `--resume` continues the run of
+a `--tag` from its saved state up to a larger `--steps`.
+
+Outputs go to `scripts/analysis/top1_chains/` (`--output-dir` overrides it), named after
+`--tag`: `<tag>.json`, `<tag>.log`, `<tag>_metrics.tsv`, `<tag>_step<step>.pt` and
+`<tag>_resume.pt`. A tag that already has files there is not overwritten: `train` then
+needs `--resume` or another `--tag`. A resumed run logs to `<tag>_<pid>.log`. `tuning`
+and `readout` log what they print, to `<tag>_tuning_<time>_<pid>.log` and
+`<tag>_readout_<time>_<pid>.log`. `clean.py` does not touch this folder. The runs stored
+there, and what they show, are in
+[fixed_random_top1_twohop.md](fixed_random_top1_twohop.md).

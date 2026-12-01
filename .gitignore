@@ -21,6 +21,7 @@ temp_figure/
 /notebooks/verify_rflo_scaling/
 /notebooks/rflo_trace_gain/
 /scripts/analysis/embedding_credit_paths/
+/scripts/analysis/top1_chains/
 
 # Timestamped console output
 log/

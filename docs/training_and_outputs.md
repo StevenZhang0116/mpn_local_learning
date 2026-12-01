@@ -262,7 +262,7 @@ of the input embedding and of every MP layer; the readout stays linear. The defa
 `tanh` is the previous computation. All rules in a command use the same activation:
 BPTT differentiates it by autograd, and the local rules use its derivative, so every
 exactness statement (the top MP layer under `exact_spatial`, `--cross-layer-steps 1`
-at `T=2`, `local_diag_rflo` = `local_exact_rowlocal` under `top1_abs` or `cyclic_top1` routing with the
+at `T=2`, `local_diag_rflo` = `local_exact_rowlocal` under any top-1 routing with the
 RFLO trace-gain cap off) holds for each choice. At a pre-activation of exactly 0,
 `relu` has derivative 0 in both.
 
