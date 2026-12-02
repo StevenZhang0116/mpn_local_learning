@@ -63,6 +63,12 @@ numbers of MP layers: `check --layers 3` at K=8 and width 256 differs by 1.7e-16
 `tests/test_top1_chains.py` repeats the comparison on small networks of one to four MP
 layers with the modulation bound active.
 
+The recursion itself lives in `core/mpn_chains.py`. `train_mpn.py --mp-chains` runs a
+network through it as well, with the training script's own tasks, rules and input
+modes (see
+[training_and_outputs.md](training_and_outputs.md#one-memory-entry-per-unit-under-fixed_random_top1---mp-chains)).
+The runs on this page were made by `top1_chains.py`, before that flag existed.
+
 ## The runs
 
 Six runs, BPTT, seed 0, `twohop_K<K>_d15`, the setting of the saved `train_mpn.py` runs:
@@ -369,12 +375,16 @@ for record.
 ## Consequences for training runs
 
 - Do not read a two-hop failure under this routing from 30000 steps at K >= 6.
-- K=8 is out of reach for `train_mpn.py` as it stands. The 30000-step, three-rule run at
-  width 256 took 9.6 hours. BPTT needs more than ten times the steps, at least 1024
-  units, and an embedding scale that does not shrink with the width.
+- K=8 stays out of reach for `train_mpn.py`, and no longer for lack of time. The
+  30000-step, three-rule run at width 256 took 9.6 hours (1.15 s per step). With
+  `--mp-chains` the same step was measured at 0.16 s, and at 0.16 s and 0.23 s at widths
+  1024 and 4096. What is missing is in the task: BPTT needs more than ten times the
+  steps, at least 1024 units, and an embedding scale that does not shrink with the
+  width, for which `train_mpn.py` has no option.
 - K=5 at width 256 is the next harder setting that fits: BPTT holds two-hop above 0.9
-  from step 48000 to 56000. The command of the saved runs with the task changed, about
-  21 hours for 80000 steps by the time of the K=8 run scaled to 26 trial steps:
+  from step 48000 to 56000. The command of the saved runs with the task changed and
+  `--mp-chains` added. A step of it was measured at 0.13 s on an A100, which makes
+  80000 steps about 3 hours; without the flag a step takes 0.93 s, about 21 hours:
 
 ```bash
 python scripts/training/train_mpn.py --task twohop_K5_d15 --hidden 256 256 --no-residual \
@@ -383,7 +393,7 @@ python scripts/training/train_mpn.py --task twohop_K5_d15 --hidden 256 256 --no-
   --local-bias-mode exact --cross-layer-steps 0 --input-mode exact \
   --rules bptt local_direct local_diag_rflo \
   --optimizer adam --lr 0.001 --lr-schedule constant \
-  --steps 80000 --runs 1 --seed 0
+  --steps 80000 --runs 1 --seed 0 --mp-chains
 ```
 
 ## Files and commands

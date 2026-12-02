@@ -17,6 +17,12 @@ A trial then costs L N numbers per step instead of the network's L modulation ma
 N x N, so two-hop recall can be trained for hundreds of thousands of steps at many widths
 at once. scripts/analysis/illustrations/top1_chains.png draws the equivalence for L = 2.
 
+The recursion is core/mpn_chains.py's, which train_mpn.py --mp-chains also runs. That flag
+trains one network with everything the training script offers (any task, rule and input
+mode, its logs, figures and checkpoints). This script is for what the training script
+does not do: many widths and initial scales side by side in one run on two-hop recall,
+and the analyses of the chains below.
+
     check     the chains against the network train_mpn.py builds, or against a saved one:
               final-step logits, loss and every gradient of every rule on one batch
     train     several independent networks ("blocks") on one stream of batches
@@ -69,6 +75,7 @@ import torch.nn.functional as F
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "training"))  # the training scripts and their _bootstrap
 import _bootstrap  # noqa: E402,F401  (puts core/ and scripts/tasks/ on sys.path)
+import mpn_chains  # noqa: E402
 import tasks  # noqa: E402
 import train_mpn  # noqa: E402
 from associative_recall_tasks import two_hop_generator  # noqa: E402
@@ -113,22 +120,26 @@ def depth_of(P):
     return (len(P) - 3) // 2
 
 
+def as_chains(P, eta=ETA, lam=LAM):
+    """The chain parameters P as core/mpn_chains.py steps them: every unit reads the unit at
+    its own position, the units are tanh and the modulations are clipped to [-1, 1]."""
+    depth = depth_of(P)
+    return mpn_chains.Chains(
+        weights=[P[f"w{l}"] for l in range(1, depth + 1)],
+        biases=[P[f"b{l}"] for l in range(1, depth + 1)],
+        routes=[None] * depth, eta=[eta] * depth, lam=[lam] * depth,
+        write=[mpn_chains.hard_bound(-1.0, 1.0)] * depth, additive=[False] * depth, act=torch.tanh)
+
+
 def last_step(P, X, eta=ETA, lam=LAM):
     """(acts, m) at the last step for inputs X of shape (trials, steps, 3 * symbols).
     acts[0] is the embedding output and acts[l] the activity of MP layer l; m[l - 1] is
     the modulation of layer l as the step before left it, which is what the last step
-    reads. Each is (trials, chains). The modulations start at zero. torch.clamp has the
-    value and the derivative of the network's hard bound."""
-    layers = range(1, depth_of(P) + 1)
+    reads. Each is (trials, chains). The modulations start at zero."""
     xs = torch.tanh(X @ P["e"].T + P["beta"])
-    m = [xs.new_zeros(xs.shape[0], xs.shape[-1]) for _ in layers]
-    last = xs.shape[1] - 1
-    for t in range(last + 1):
-        acts = [xs[:, t]]
-        for l in layers:
-            acts.append(torch.tanh(P[f"w{l}"] * (1 + m[l - 1]) * acts[l - 1] + P[f"b{l}"]))
-        if t < last:
-            m = [torch.clamp(lam * m[l - 1] + eta * acts[l] * acts[l - 1], -1.0, 1.0) for l in layers]
+    start = [xs.new_zeros(xs.shape[0], xs.shape[-1]) for _ in range(depth_of(P))]
+    for acts, m in mpn_chains.unroll(as_chains(P, eta, lam), xs, start):
+        pass
     return acts, m
 
 
@@ -157,12 +168,11 @@ def chain_gradients(P, X, loss, direct=None, rflo=None, eta=ETA, lam=LAM):
     depth = depth_of(P)
     order = names(depth)
     acts, m = last_step(P, X, eta, lam)
+    chains = as_chains(P, eta, lam)
 
     def above(h, l):
         """Layer l's activity h, carried through the layers above with fixed memories."""
-        for upper in range(l + 1, depth + 1):
-            h = torch.tanh(P[f"w{upper}"] * (1 + m[upper - 1].detach()) * h + P[f"b{upper}"])
-        return h
+        return mpn_chains.replay(chains, h, l, m)
 
     lower = range(1, depth) if rflo is not None else ()
     grads = dict(zip(order, torch.autograd.grad(loss(acts[-1]), [P[name] for name in order],
@@ -212,9 +222,11 @@ def chain_params(net):
 def reference_network(symbols, width, delay, seed=0, batch=32, layers=2):
     """(net, batch, loss_and_grad): the network train_mpn.py builds for REFERENCE with
     `layers` MP layers of one width, at its initial weights and in float64, one training
-    batch and the task's loss, set up as in train_common.run_seed."""
+    batch and the task's loss, set up as in train_common.run_seed. It is the standard
+    class, with its dense memories: what `check` compares the chains with."""
     cfg = training_config(["--task", f"twohop_K{symbols}_d{delay}", "--net", "dmpn",
-                           "--hidden", *[str(width)] * layers, *REFERENCE, "--seed", str(seed)])
+                           "--hidden", *[str(width)] * layers, *REFERENCE, "--no-mp-chains",
+                           "--seed", str(seed)])
     np.random.seed(seed)
     torch.manual_seed(seed)
     task = cfg.task if cfg.task is not None else tasks.make_task(cfg.ruleset)
@@ -225,8 +237,10 @@ def reference_network(symbols, width, delay, seed=0, batch=32, layers=2):
 
 
 def saved_network(path, delay, seed=0, batch=32):
-    """(net, batch, loss_and_grad) for a network train_mpn.py saved, in float64."""
-    net = train_mpn.load_net(path, device=torch.device("cpu"), dtype=torch.float64)
+    """(net, batch, loss_and_grad) for a network train_mpn.py saved, in float64 and as the
+    standard class, which is what `check` compares the chains with (also for a network
+    trained with --mp-chains)."""
+    net = train_mpn.load_net(path, device=torch.device("cpu"), dtype=torch.float64, chains=False)
     task = tasks.make_task(f"twohop_K{net.n_output}_d{delay}")
     np.random.seed(seed)
     data = task.train_batch({}, {}, batch, torch.device("cpu"), torch.float64)

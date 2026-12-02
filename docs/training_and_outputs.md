@@ -301,6 +301,84 @@ Reducing batch size changes samples per optimizer step, not sequence length or
 the BPTT gradient definition. At batch 16, 5000 steps sample 80,000 images per
 rule/seed, versus 640,000 at batch 128 (sampling is with replacement).
 
+## One memory entry per unit under `fixed_random_top1` (`--mp-chains`)
+
+With `--mp-input-routing fixed_random_top1` every MP unit reads one fixed unit of the
+layer below. Of a layer's memory, a matrix of post by pre units per trial, only one
+entry per post unit is then ever read or written. `--mp-chains` builds the same network
+with those entries alone (`core/mpn_chains.py`):
+
+```bash
+python scripts/training/train_mpn.py --task twohop_K8_d15 --hidden 256 256 --no-residual \
+  --eta 0.3 --lam 0.99 \
+  --mp-input-routing fixed_random_top1 --mp-weight-init-scale active_fanin \
+  --local-bias-mode exact --cross-layer-steps 0 --input-mode exact \
+  --rules bptt local_direct local_diag_rflo \
+  --optimizer adam --lr 0.001 --lr-schedule constant \
+  --steps 30000 --runs 1 --seed 0 --mp-chains
+```
+
+It is the same model. The parameters, their initial values for a seed and the
+checkpoints are those of a run without the flag. Outputs and gradients agree to rounding
+for every rule, every `--input-mode` and `--local-bias-mode`, and with the loss at the
+last step or at every step (`tests/test_mpn_chains.py` compares the two classes in
+float64). A 200-step run of the command above at K=4 and width 128, in float32 on the
+GPU, logged the same accuracies, losses and gradient cosines with and without the flag,
+to every printed digit. Two things differ.
+
+**Cost.** Milliseconds per training step of the whole loop with the three rules above
+(each rule's gradient, update and validation forward), on one A100, float32, batch 128,
+two MP layers unless stated:
+
+| Task and width | Without the flag | `--mp-chains` |
+|---|---|---|
+| `twohop_K8_d15`, 256 | 1145 | 158 |
+| `twohop_K8_d15`, 256, `--input-mode match` | 915 | 137 |
+| `twohop_K5_d15`, 256 | 928 | 131 |
+| `twohop_K4_d15`, 256 | 857 | 121 |
+| `twohop_K4_d15`, 128 | 317 | 120 |
+| `twohop_K8_d15`, 1024 | not measured | 158 |
+| `twohop_K8_d15`, 4096 | not measured | 228 |
+| `twohop_K8_d15`, 256, four MP layers | not measured | 282 |
+
+With the flag the time is set by the number of small operations per trial step, so it
+grows with the trial length and the depth and hardly with the width. About 70 of the
+158 ms are the validation forward, which the loop runs after every update of every
+rule, in three chunks of the batch size.
+
+**How the local rules are computed.** By automatic differentiation instead of forward
+traces. With one synapse per unit, each local rule is the gradient of the outputs
+recomputed from one layer's activity with the memories above that layer held fixed:
+
+| Parameters | Recomputed from |
+|---|---|
+| readout | the top layer's activity (the outputs themselves) |
+| MP layer, `local_exact_rowlocal` and `local_diag_rflo` | that layer's activity, with its history through its own memory |
+| MP layer, `local_direct`, and a bias with the direct factor | the embedding's activity: no memory is differentiated |
+| embedding, `three_factor` | the embedding's activity |
+| embedding, `diag_mtrace` | the first MP layer's activity, with what the embedding wrote into its memory |
+| embedding, `exact`, and everything under `bptt` | nothing is held fixed |
+
+A local run with the flag therefore gives the updates of the online rules without being
+an online computation. In the console log its backward passes are counted under
+`fwd ms`; `bwd ms` stays zero for the local rules.
+
+The flag takes `--net dmpn`, `--no-residual` (the residual is on by default),
+`--mp-input-norm none`, the `exact_spatial` signal, `--cross-layer-steps 0` and no
+`--rflo-trace-rho`. Any other combination stops with one line that names what is
+missing, before a network is built. The widths may differ between layers. The
+activation, `--eta` per layer, `--lam`, `--mp-type`, the modulation mode and bound,
+`--input-normalize` and the initial scale are free.
+
+With the flag the run's `config.json` and each checkpoint's `net_params` hold
+`"mp_chains": true`, and the header of the console log says `(chain computation)`;
+without it none of these appear. `train_mpn.load_net(path)` returns the class the run
+used. Both classes share one `state_dict`, so `load_net(path, chains=False)` gives a
+`DeepMultiPlasticNet` with the same weights, which is what `forward`, `track_states` and
+a layer's `M` need, and `chains=True` gives the chain class for any deep
+`fixed_random_top1` checkpoint. `--no-mp-chains` switches the flag off again for a
+caller that runs several commands in one process.
+
 ## Outputs and run IDs
 
 Each run writes a two-panel (train / test) figure of the task's plotted metric,

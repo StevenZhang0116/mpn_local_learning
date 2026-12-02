@@ -298,6 +298,13 @@ chains directly on two-hop recall. A trial then costs `L N` numbers per step ins
 `L` modulation matrices of `N x N`: with two layers under BPTT, 20 to 50 ms per training
 step on an A100 for 2600 to 10000 chains in total.
 
+The recursion is `core/mpn_chains.py`'s, which `train_mpn.py --mp-chains` runs too
+([training_and_outputs.md](training_and_outputs.md#one-memory-entry-per-unit-under-fixed_random_top1---mp-chains)).
+That flag trains one network with everything the training script offers: any task, rule
+and input mode, its logs, figures and checkpoints. This script is for what the training
+script does not do: many widths and initial scales side by side in one run, all rules on
+one unroll, and the analyses of the chains.
+
 | Command | What it does |
 |---|---|
 | `check` | Builds the network `train_mpn.py` builds for the reference command, or loads `--checkpoint`, and compares final-step logits, loss and every gradient of `bptt`, `local_direct` and `local_diag_rflo` with the chain model on one batch, in float64 on the CPU. A network whose local rules are not the reference ones is compared under BPTT alone. Exits non-zero above 1e-9. |

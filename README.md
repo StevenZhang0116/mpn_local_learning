@@ -31,6 +31,8 @@ Readout gradients are always exact. `--mp-type mult` (default) uses
 ## Layout
 
 - `core/` — shared library: `mpn.py` (MultiPlasticNet, DeepMultiPlasticNet),
+  `mpn_chains.py` (the deep MPN under `fixed_random_top1` with one memory entry per
+  unit, `train_mpn.py --mp-chains`),
   `rnn.py` (LeakyRNN), `gru.py` (GRU with BPTT and a GRU-specific RFLO),
   `mpn_tasks.py`, `net_helpers.py`, `helper.py`, `run_logging.py`.
 - `scripts/training/` — `train_mpn.py`, `train_rnn.py`, `train_gru.py` (lockstep
@@ -155,6 +157,14 @@ With equal widths the stack is then a set of independent chains, one per unit.
 two-hop recall needs under this routing: training steps, number of chains and
 initial scale.
 
+Under this routing a layer's memory matrix has one used entry per unit. `--mp-chains`
+keeps those entries alone: the same parameters, initial values, checkpoints and
+gradients (to rounding) for every rule and input mode. With three rules on
+`twohop_K8_d15`, a training step on an A100 takes 158 ms instead of 1145 ms at width
+256, and 228 ms at width 4096. It needs `--no-residual`, no MP-input norm and the
+default `exact_spatial` signal. See
+[docs/training_and_outputs.md](docs/training_and_outputs.md#one-memory-entry-per-unit-under-fixed_random_top1---mp-chains).
+
 All top-1 modes retain at most one input **per row** and step. Starting
 from zero sensitivity, a Hebbian write can update only the winning diagonal
 entry of each row's weight trace. With the RFLO gain cap disabled (default),
@@ -198,7 +208,7 @@ python scripts/training/train_mpn.py --net dmpn --task wh_mid --hidden 16 16 \
 
 | Topic | File |
 |---|---|
-| Tasks, models, batch size, output layout, console log, cleaning, adding a task | [docs/training_and_outputs.md](docs/training_and_outputs.md) |
+| Tasks, models, batch size, `--mp-chains`, output layout, console log, cleaning, adding a task | [docs/training_and_outputs.md](docs/training_and_outputs.md) |
 | `--learning-signal`, defaults, `--local-bias-mode`, supported combinations | [docs/learning_signals.md](docs/learning_signals.md) |
 | Local readout heads, `--head-lr-mult`, `--lr-schedule` | [docs/local_readout_heads.md](docs/local_readout_heads.md) |
 | `--input-mode` (`diag_mtrace`, `paired`) | [docs/input_modes.md](docs/input_modes.md) |

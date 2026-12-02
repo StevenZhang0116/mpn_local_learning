@@ -172,6 +172,10 @@ class RunConfig:
     activation: str = "tanh"
     mp_input_routing: str = "dense"
     mp_weight_init_scale: str = "legacy"
+    # The deep MPN is built as mpn_chains.ChainMultiPlasticNet (MPN: --mp-chains): the same
+    # model under fixed_random_top1 with one memory entry per unit. Recorded in the tag,
+    # config.json and the log header only when on.
+    mp_chains: bool = False
 
 
 # ─── Path helpers (read the passed cfg, i.e. the caller's live globals) ───────
@@ -189,6 +193,8 @@ def param_tag(cfg):
         tag += f"_routing-{cfg.mp_input_routing}"
     if getattr(cfg, "mp_weight_init_scale", "legacy") != "legacy":
         tag += f"_winit-{cfg.mp_weight_init_scale}"
+    if getattr(cfg, "mp_chains", False):
+        tag += "_chains"
     if getattr(cfg, "mp_input_norm", "none") != "none":
         tag += f"_mpnorm-{cfg.mp_input_norm}"
         if getattr(cfg, "mp_input_norm_skip_first", False):
@@ -644,6 +650,8 @@ def run_seed(cfg, seed, record_steps):
     #   bwd — the backward pass: BPTT's torch.autograd.grad; ZERO for the local
     #         rules (they have no backward). BPTT reports its own fwd/bwd split via
     #         net._bptt_fwd_s / _bptt_bwd_s; local rules → fwd = grad-production, bwd = 0.
+    #         (A --mp-chains net takes its local rules by autograd inside
+    #         sequence_gradients; those backward passes are charged to fwd as well.)
     #   opt — grad-clip + optimizer.step() + param_clamp (rule-independent).
     t_fwd = {r: 0.0 for r in cfg.rules_to_run}
     t_bwd = {r: 0.0 for r in cfg.rules_to_run}
@@ -1114,6 +1122,8 @@ def save_config(cfg, path=None):
                 widths[0] = net_params.get("linear_embed", 128)
             record["mp_weight_init_scale"] = mode
             record["mp_weight_init_gains"] = [mp_weight_init_gain(w, routing, mode) for w in widths]
+        if getattr(cfg, "mp_chains", False):
+            record["mp_chains"] = True
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "w") as fh:
             json.dump(record, fh, indent=2)
@@ -1192,6 +1202,7 @@ def run_experiment(cfg):
           f"{'  (input norm ON)' if getattr(cfg, 'input_normalize', False) else ''}"
           f"{f'  (activation: {cfg.activation})' if getattr(cfg, 'activation', 'tanh') != 'tanh' else ''}"
           f"{f'  (MP-input routing: {cfg.mp_input_routing})' if getattr(cfg, 'mp_input_routing', 'dense') != 'dense' else ''}"
+          f"{'  (chain computation)' if getattr(cfg, 'mp_chains', False) else ''}"
           f"{f'  (MP-input norm: {cfg.mp_input_norm}' + (', layer 0 un-normalized' if getattr(cfg, 'mp_input_norm_skip_first', False) else '') + ')' if getattr(cfg, 'mp_input_norm', 'none') != 'none' else ''}"
           f"{f'  (residual scale={cfg.residual_scale:g})' if getattr(cfg, 'mp_residual', False) else ''}"
           f"{f'  (cross-layer x{cfg.cross_layer_steps})' if getattr(cfg, 'cross_layer_steps', 0) else ''}"

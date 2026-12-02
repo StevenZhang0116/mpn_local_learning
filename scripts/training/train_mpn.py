@@ -100,6 +100,7 @@ import numpy as np
 
 import _bootstrap  # puts core/ and scripts/{training,tasks}/ on sys.path; exposes ROOT
 import mpn         # core/mpn.py — the efficiency-optimized implementation
+import mpn_chains  # core/mpn_chains.py — the same model under fixed_random_top1, one synapse per unit
 import tasks
 import train_common as tc
 from run_logging import tee_output, rename_active_log
@@ -219,6 +220,13 @@ ACTIVATION = "tanh"
 # k > 1 does not have that property. --mp-input-routing on CLI.
 MP_INPUT_ROUTING = "dense"
 MP_WEIGHT_INIT_SCALE = "legacy"
+# Under fixed_random_top1 every MP unit has one input, so a layer's (batch, post, pre)
+# memory holds one used entry per post unit. --mp-chains builds the network as
+# mpn_chains.ChainMultiPlasticNet, which keeps (batch, units) memories instead: the same
+# parameters, initial values, checkpoints and gradients (to rounding), several times
+# faster and with a cost that grows little with the width. Off by default;
+# --mp-chains / --no-mp-chains on CLI.
+MP_CHAINS = False
 # Identity skip around each MP block: h_{n+1} = h_n + RESIDUAL_SCALE * act(z_n)
 # (dmpn only). A same-time, parameter-free, memoryless op — it stays fully local (the
 # local rules gain the residual's identity Jacobian term in the inter-layer signal;
@@ -481,6 +489,9 @@ def build_params():
             "input_layer_bias": True,
             "input_init_type": "xavier",
         })
+    if MP_CHAINS:
+        # Recorded only when on, so a run without the flag keeps its net_params as they were.
+        net_params["mp_chains"] = True
     if LAM is not None:
         # The core prioritizes m_time_scale over lam_clamp, so keep only the
         # explicit decay when requested; its time constant is derived from dt.
@@ -538,9 +549,11 @@ def forward_outputs(net, inputs):
 
 
 def _net_class():
-    """The network class selected by NET_TYPE, from the MPN implementation module."""
+    """The network class selected by NET_TYPE (and MP_CHAINS, for the deep net)."""
     m = _mpn()
-    return m.DeepMultiPlasticNet if NET_TYPE == "dmpn" else m.MultiPlasticNet
+    if NET_TYPE != "dmpn":
+        return m.MultiPlasticNet
+    return mpn_chains.ChainMultiPlasticNet if MP_CHAINS else m.DeepMultiPlasticNet
 
 
 def _arch_tag():
@@ -605,6 +618,7 @@ def _cfg():
         activation=ACTIVATION,
         mp_input_routing=MP_INPUT_ROUTING,
         mp_weight_init_scale=MP_WEIGHT_INIT_SCALE,
+        mp_chains=MP_CHAINS,
         mp_input_norm=MP_INPUT_NORM, mp_input_norm_eps=MP_INPUT_NORM_EPS,
         mp_input_norm_skip_first=MP_INPUT_NORM_SKIP_FIRST,
         mp_residual=_mp_residual(), residual_scale=RESIDUAL_SCALE,
@@ -637,17 +651,26 @@ def replot_from_npz(npz_path, save_to=None):
     return tc.replot_from_npz(_cfg(), npz_path, save_to=save_to)
 
 
-def load_net(path, device=None, dtype=DTYPE):
+def load_net(path, device=None, dtype=DTYPE, chains=None):
     """Reload a network saved during training. Reconstructs whichever class the
     checkpoint's net_params describes ('dmpn' → DeepMultiPlasticNet, else
     MultiPlasticNet), independent of the current NET_TYPE, with trained weights
     and learning_rule restored. Pass an existing checkpoint path; ckpt_path()
-    refers to the current process's experiment, not a previous CLI invocation."""
+    refers to the current process's experiment, not a previous CLI invocation.
+
+    A deep net trained with --mp-chains comes back as a ChainMultiPlasticNet. The
+    two deep classes share one state_dict, so `chains` picks either for any deep
+    fixed_random_top1 checkpoint: False for the standard class (needed to inspect a
+    step: forward, track_states, a layer's M), True for the chain class."""
     device = device or DEVICE
     ckpt = torch.load(path, map_location=device, weights_only=False)
     m = _mpn()  # the MPN implementation module (core/mpn.py)
-    net_cls = (m.DeepMultiPlasticNet if ckpt["net_params"].get("net_type") == "dmpn"
-               else m.MultiPlasticNet)
+    if ckpt["net_params"].get("net_type") != "dmpn":
+        net_cls = m.MultiPlasticNet
+    elif (ckpt["net_params"].get("mp_chains", False) if chains is None else chains):
+        net_cls = mpn_chains.ChainMultiPlasticNet
+    else:
+        net_cls = m.DeepMultiPlasticNet
     net = net_cls(ckpt["net_params"], verbose=False).to(device).to(dtype)
     net.load_state_dict(ckpt["state_dict"])
     net.learning_rule = ckpt.get("learning_rule", net.learning_rule)
@@ -717,6 +740,15 @@ def parse_arguments(argv=None):
                         "neuron at initialization, a random permutation for equal widths. "
                         "Top-1 modes give exact within-layer diagonal MP weight eligibility "
                         "with the RFLO trace-gain cap off (--rflo-trace-rho unset). Default: %(default)s.")
+    g.add_argument("--mp-chains", action=argparse.BooleanOptionalAction, default=MP_CHAINS,
+                   help="with --mp-input-routing fixed_random_top1: keep one memory entry per unit "
+                        "(batch x units) instead of the dense (batch x post x pre) matrix of which "
+                        "that routing uses one entry per row. The same parameters, initial values, "
+                        "checkpoints and gradients, to rounding; several times faster, and the cost "
+                        "grows little with the width. The local rules are then taken by automatic "
+                        "differentiation rather than forward traces. Requires --net dmpn, "
+                        "--no-residual, --mp-input-norm none, the exact_spatial signal, "
+                        "--cross-layer-steps 0 and no --rflo-trace-rho. Default: %(default)s.")
     g.add_argument("--mp-input-norm", choices=["none", "rms"], default=MP_INPUT_NORM,
                    help="per-step RMS normalization of every MP layer's presynaptic input "
                         "(x_hat = x / sqrt(mean(x^2) + eps), so ||x_hat||^2 equals the fan-in "
@@ -987,6 +1019,14 @@ def validate_config(p, args):
         mpn.mp_input_routing_k(args.mp_input_routing)
     except ValueError as exc:
         p.error(f"--mp-input-routing: {exc}")
+    if args.mp_chains:
+        missing = mpn_chains.blockers(
+            net=args.net, routing=args.mp_input_routing, residual=args.residual,
+            input_norm=args.mp_input_norm, feedback=args.feedback,
+            learning_signal=args.learning_signal, cross_layer_steps=args.cross_layer_steps,
+            rflo_trace_rho=args.rflo_trace_rho)
+        if missing:
+            p.error("--mp-chains requires " + ", ".join(missing))
     if (args.mp_input_norm != 'none' and not args.mp_input_norm_skip_first
             and args.input_mode in ('diag_mtrace', 'paired')):
         p.error(f"--mp-input-norm {args.mp_input_norm} is not supported with --input-mode "
@@ -1064,7 +1104,7 @@ def main():
     global LR, HEAD_LR_MULT, LR_SCHEDULE, LR_PATIENCE, LR_FACTOR, OPTIMIZER, REG_LAMBDA
     global RESIDUAL_SCALE
     global ACTIVATION, MP_INPUT_ROUTING, MP_INPUT_NORM, MP_INPUT_NORM_EPS, MP_INPUT_NORM_SKIP_FIRST
-    global MP_WEIGHT_INIT_SCALE
+    global MP_WEIGHT_INIT_SCALE, MP_CHAINS
     args = _parse_args()
     DFA_PRESET = args.dfa
     NET_TYPE = args.net
@@ -1102,6 +1142,7 @@ def main():
     ACTIVATION = args.activation
     MP_INPUT_ROUTING = args.mp_input_routing
     MP_WEIGHT_INIT_SCALE = args.mp_weight_init_scale
+    MP_CHAINS = args.mp_chains
     MP_INPUT_NORM = args.mp_input_norm
     MP_INPUT_NORM_EPS = args.mp_input_norm_eps
     MP_INPUT_NORM_SKIP_FIRST = args.mp_input_norm_skip_first

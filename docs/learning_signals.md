@@ -87,6 +87,10 @@ Supported signal/input combinations for `dmpn` runs with local rules:
 | `dfa` | `match`, `exact`, `three_factor` | `0` only |
 | `local_readout`, `mixed` | `match`, `three_factor`, `diag_mtrace`, `paired` | `0` only |
 
+`--mp-chains`, the computation with one memory entry per unit under `fixed_random_top1`
+([training_and_outputs.md](training_and_outputs.md#one-memory-entry-per-unit-under-fixed_random_top1---mp-chains)),
+takes the `exact_spatial` row with `--cross-layer-steps 0`.
+
 `--input-mode exact` under a global signal and `--input-mode three_factor` under `bptt`
 are hybrids (a BPTT embedding gradient in a local run, or a local embedding rule in the
 BPTT baseline); the console's per-rule line records what each rule actually runs, e.g.
