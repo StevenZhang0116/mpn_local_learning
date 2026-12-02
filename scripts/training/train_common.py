@@ -152,14 +152,15 @@ class RunConfig:
     arch_desc: str = ""
     # y-axis label for the plotted panels (task-dependent: an accuracy label for the
     # ring tasks, seq-MNIST and two-hop recall; a loss label for the adding problem,
-    # the nonlinear-system tasks and the repeat/alternate tasks).
+    # the nonlinear-system tasks, the repeat/alternate tasks and the successor tasks).
     acc_label: str = "angle accuracy (%)"
     # Which curve the figure shows: 'accuracy' (percent, 0-110 y) or 'loss'
     # (the task's loss, log-y). The regression tasks use 'loss': accuracy is
     # uninformative for the adding problem, and the nonlinear-system tasks' accuracy
     # hook returns a skill score that can be negative. The repeat/alternate tasks use
     # it too (their cross-entropy): accuracy can only move within a few points there.
-    # The accuracy hook is logged either way.
+    # So do the successor tasks: the cross-entropy separates their two reference
+    # predictors better than the accuracy does. The accuracy hook is logged either way.
     metric: str = "accuracy"
     # At each recorded step, also log the per-weight-matrix cosine similarity
     # between every non-BPTT rule's gradient and the TRUE BPTT gradient at the same
@@ -1172,7 +1173,8 @@ def replot_from_npz(cfg, npz_path, save_to=None):
 def held_out_reference(cfg):
     """Scores of the fixed predictors a task defines on its own held-out set, as
     {name: {'accuracy': .., 'loss': ..}}, in the task's order. The repeat/alternate
-    tasks define two (the latest transition alone and the optimal filter); a task
+    tasks define two (the latest transition alone and the optimal filter) and so do
+    the successor tasks (the last follower alone and the optimal filter); a task
     without a `reference` method gives {}. The held-out set is the one run_seed
     builds, so the numbers are directly comparable with the validation columns."""
     task = cfg.task if cfg.task is not None else tasks.make_task(cfg.ruleset)

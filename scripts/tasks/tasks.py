@@ -32,8 +32,8 @@ A Task also declares its OBJECTIVE via a `loss_and_grad` attribute (the
              Passing None keeps the net on its module-local fast path (the local
              rules' single-pass masked-MSE branch), so the default tasks are
              byte-for-byte unchanged.
-    fn    -> a task-specific loss (seq-MNIST, two-hop recall and the
-             repeat/alternate tasks use masked cross-entropy on logits).
+    fn    -> a task-specific loss (seq-MNIST, two-hop recall, the repeat/alternate
+             tasks and the successor tasks use masked cross-entropy on logits).
              Any non-default loss routes the local rules through their two-pass
              path (forward once for outputs, then loss_and_grad for grad_output).
 The objective is per-task by design; different tasks need not share one loss.
@@ -47,11 +47,18 @@ The objective is per-task by design; different tasks need not share one loss.
                                                       nonlinear system identification
     'repalt_sym' / 'repalt_trans'[_p..][_h..][_T..] -> RepeatAlternateTask
                                                       hidden state from repeats and alternations
+    'succ_sym' / 'succ_pair'[_K..][_p..][_T..] -> SuccessorTask
+                                                      the next symbol under a hidden table of followers
     anything else      -> MultiTaskAdapter()          the ring tasks (unchanged)
 
 A Task may also define `reference(task_params, train_params)`: the scores of fixed
 predictors on its held-out set, {name: {'accuracy': .., 'loss': ..}}. The training
 loop prints them once and draws them on its figure (see train_common.held_out_reference).
+
+A Task may also define `query_accuracy(output, labels, inputs)`: the validation
+accuracy split by kind of step, {kind: accuracy} (two-hop recall: one_hop / two_hop;
+the successor tasks: new / seen). The training loop prints it with every validation
+record and stores one `valid_<kind>` curve per kind.
 """
 import os
 import re
@@ -65,6 +72,7 @@ from adding_tasks import AddingProblemTask
 from associative_recall_tasks import TwoHopRecallTask
 from nonlinear_system_tasks import NonlinearSystemTask, VARIANTS as WH_VARIANTS
 from repeat_alternate_tasks import RepeatAlternateTask, VARIANTS as REPALT_VARIANTS
+from successor_tasks import SuccessorTask, VARIANTS as SUCC_VARIANTS
 from mpn import masked_cross_entropy_loss_and_grad
 
 
@@ -75,8 +83,9 @@ class MultiTaskAdapter:
 
     # The training loop plots this metric (see train_common). 'accuracy' → the
     # accuracy() curve, percent, 0-110 y-range; 'loss' → the task's loss, log-y
-    # (used by the regression tasks, where accuracy is uninformative, and by the
-    # repeat/alternate tasks, where it can only move within a few points).
+    # (used by the regression tasks, where accuracy is uninformative, by the
+    # repeat/alternate tasks, where it can only move within a few points, and by the
+    # successor tasks, whose reference predictors the cross-entropy separates better).
     metric = "accuracy"
     y_label = "angle accuracy (%)"
     loss_and_grad = None            # default masked MSE (net's module-local fast path)
@@ -355,6 +364,38 @@ def _repalt_task(ruleset):
     return RepeatAlternateTask(variant=parts[1], **kwargs)
 
 
+def is_succ(ruleset):
+    """True if the RULESET string names a successor-table (succ_sym / succ_pair) variant."""
+    return str(ruleset).lower().split("_")[0] == "succ"
+
+
+def _succ_task(ruleset):
+    """Build a SuccessorTask from the RULESET string. 'succ_sym' and 'succ_pair' use
+    the defaults (4 symbols, p_follow=0.8, 32 steps). Optional fragments, in any
+    order, change one value each: 'K<symbols>' the number of symbols, 'p<percent>'
+    the probability p_follow (with 'p' as the decimal point) and 'T<steps>' the
+    sequence length. 'succ_sym_K5_p87p5_T48' -> 5 symbols, p_follow=0.875, 48 steps."""
+    usage = ("use succ_sym or succ_pair, optionally followed by _K<symbols>, _p<percent> "
+             "('p' is the decimal point) and _T<steps>, e.g. succ_sym_K5_p87p5_T48")
+    parts = str(ruleset).lower().split("_")
+    if len(parts) < 2 or parts[1] not in SUCC_VARIANTS:
+        raise ValueError(f"cannot parse successor task name {ruleset!r}; {usage}")
+    values = {}
+    for fragment in parts[2:]:
+        m = re.fullmatch(r"([kpt])(\d+(?:p\d+)?)", fragment)
+        if m is None or m.group(1) in values or (m.group(1) in "kt" and "p" in m.group(2)):
+            raise ValueError(f"cannot parse successor task name {ruleset!r}; {usage}")
+        values[m.group(1)] = float(m.group(2).replace("p", "."))
+    kwargs = {}
+    if "k" in values:
+        kwargs["n_symbols"] = int(values["k"])
+    if "p" in values:
+        kwargs["p_follow"] = values["p"] / 100.0
+    if "t" in values:
+        kwargs["seq_len"] = int(values["t"])
+    return SuccessorTask(variant=parts[1], **kwargs)
+
+
 def make_task(ruleset):
     """Map a RULESET string to a Task:
       'seqmnist' / 'seqmnist_pixel' -> SeqMNISTTask (row / pixel)
@@ -362,6 +403,7 @@ def make_task(ruleset):
       'twohop' (or 'twohop_K<symbols>_d<delay>') -> TwoHopRecallTask
       'wh_mid' / 'wh_out' (or e.g. 'wh_mid_b95_g2p5_T32') -> NonlinearSystemTask
       'repalt_sym' / 'repalt_trans' (or e.g. 'repalt_sym_p60_h0p5_T128') -> RepeatAlternateTask
+      'succ_sym' / 'succ_pair' (or e.g. 'succ_sym_K5_p87p5_T48') -> SuccessorTask
       anything else                 -> multitask ring-task pipeline (unchanged)."""
     key = str(ruleset).lower()
     if key in ("seqmnist", "smnist", "mnist"):
@@ -376,6 +418,8 @@ def make_task(ruleset):
         return _wh_task(key)
     if is_repalt(key):
         return _repalt_task(key)
+    if is_succ(key):
+        return _succ_task(key)
     return MultiTaskAdapter()
 
 

@@ -1,7 +1,8 @@
 """A task's reference predictors in the training loop (train_common.held_out_reference):
 the repeat/alternate tasks' two reference scores reach the console, config.json, the
 figure's .npz and the figure itself, and a task that defines none leaves all four as
-they were."""
+they were. The successor tasks' reference scores are recorded the same way, next to
+their validation accuracy on new and on seen symbols."""
 import contextlib
 import io
 import json
@@ -90,6 +91,35 @@ class TestTaskReference(unittest.TestCase):
                 np.testing.assert_allclose([level for _, level in panel],
                                            [level for _, level in expected])
             plt.close('all')
+
+    def test_succ_scores_are_recorded_with_the_accuracy_on_new_and_seen_symbols(self):
+        with tiny_run('succ_sym_T8') as (cfg, console):
+            reference = tc.held_out_reference(cfg)
+            self.assertEqual(list(reference), ['last follower', 'optimal filter'])
+            header = console.split('── Run 1/1')[0]
+            for name, scores in reference.items():
+                self.assertIn(f"  {name:<18} accuracy {scores['accuracy']:.3f}   "
+                              f"loss {scores['loss']:.3e}", header)
+            # Every validation record also reports the accuracy on new and on seen symbols.
+            self.assertRegex(console, r'validation  new=\d\.\d{3}  seen=\d\.\d{3}')
+
+            record = json.loads(Path(tc.config_path(cfg)).read_text())
+            self.assertEqual(record['task_params']['reference'], reference)
+            self.assertEqual((record['task_params']['variant'], record['task_params']['n_symbols'],
+                              record['task_params']['p_follow'], record['task_params']['seq_len']),
+                             ('sym', 4, 0.8, 8))
+            self.assertEqual((record['metric'], record['acc_label']), ('loss', 'cross-entropy (nats)'))
+
+            with np.load(tc.data_path(cfg)) as data:
+                self.assertEqual([str(name) for name in data['reference_names']], list(reference))
+                np.testing.assert_allclose(data['reference_loss'],
+                                           [scores['loss'] for scores in reference.values()])
+                for rule in RULES:
+                    for kind in ('new', 'seen'):
+                        curve = data[f'runs__{rule}__valid_{kind}']
+                        self.assertEqual(curve.shape, (1, 2))
+                        self.assertTrue(((curve >= 0) & (curve <= 1)).all())
+            self.assertGreater(Path(tc.fig_path(cfg)).stat().st_size, 10_000)
 
     def test_a_task_without_reference_predictors_is_left_as_it_was(self):
         with tiny_run('wh_mid_T8') as (cfg, console):

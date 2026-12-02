@@ -35,6 +35,10 @@ device`. `torch.cuda.get_arch_list()` shows what a build supports; it must conta
   alternations of two symbols, the two halves of a paired control; `_p<percent>`,
   `_h<percent>` and `_T<steps>` change the process, e.g. `repalt_sym_p60_h0p5_T128`.
   See [Repeat or alternate](#repeat-or-alternate-inferring-a-hidden-state) below.
+- `succ_sym` / `succ_pair` → the next symbol under a table of followers that is hidden
+  and new in every trial, the two halves of a paired control; `_K<symbols>`,
+  `_p<percent>` and `_T<steps>` change the process, e.g. `succ_sym_K6_T48`.
+  See [Which symbol comes next](#which-symbol-comes-next-a-table-learned-within-the-trial) below.
 
 All tasks run for all three models and both BPTT and local learning. `train_gru.py`
 trains a GRU (`core/gru.py`, PyTorch gate layout r/z/n) with the same lockstep
@@ -53,8 +57,9 @@ error while reporting the task loss, so earlier `train_rnn.py` seq-MNIST RFLO cu
 optimized MSE and are not comparable with new ones. Sequential MNIST
 and two-hop recall use cross-entropy at the final step; ring tasks use masked MSE
 at their scored times, the adding problem uses final-step MSE, the
-nonlinear-system tasks use MSE at every step, and the repeat/alternate tasks use
-cross-entropy at every step but the first. The task supplies the same
+nonlinear-system tasks use MSE at every step, the repeat/alternate tasks use
+cross-entropy at every step but the first, and the successor tasks use cross-entropy
+at every step. The task supplies the same
 objective to all learning rules. The adding problem is a long-range
 credit-assignment benchmark: its BPTT-vs-local gap should widen with sequence
 length — the central question this project studies.
@@ -254,6 +259,109 @@ state last longer, so more transitions have to be combined.
 The setup is saved in `task_params` (`variant`, `p_repeat`, `hazard`, `seq_len`,
 `valid_seed`). `optimal_log_odds`, `latest_transition_log_odds` and `score` in the
 task module compute the reference predictors for any trials.
+
+## Which symbol comes next: a table learned within the trial
+
+`--task succ_sym` and `--task succ_pair` (`scripts/tasks/successor_tasks.py`) ask the
+network to name, at every step, the symbol that comes next. There are 4 symbols. In
+every trial a hidden table gives each symbol one follower. The table is a random
+permutation of the symbols, so a symbol can be its own follower. It is drawn afresh
+for every trial and never shown.
+
+| The next symbol is | Probability |
+|---|---|
+| the follower of the current symbol | `p_follow` (0.8) |
+| any of the 4 symbols, each as likely | `1 - p_follow` (0.2) |
+
+The first symbol is any of the 4. A trial has 32 steps.
+
+Across trials every symbol is followed by each of the 4 equally often, so the weights
+can learn nothing about the next symbol itself. The network has to pick up this
+trial's table from this trial's symbols: store each pair "this symbol, then that one"
+as it goes by, and find it again from its first symbol. The first time a symbol
+appears its follower has not been shown yet. About 88 % of the steps show a symbol
+that appeared before.
+
+The two tasks are a paired control: the same trials (for the same seed), the same
+network (both have 8 input channels, so the same seed gives the same initial
+weights), the same targets and the same best achievable score. Only the second group
+of input channels differs:
+
+| Task | Channels 1 to 4 | Channels 5 to 8 | Left to the network |
+|---|---|---|---|
+| `succ_sym` | the current symbol | blank | keep the symbol of the step before, store the pair, find it again |
+| `succ_pair` | the current symbol | the symbol of the step before; blank at step 0 | store the pair, find it again |
+
+![One trial as succ_sym and succ_pair code it: the hidden table, the target, the
+current symbol that both tasks show, the previous symbol that only succ_pair shows,
+and the probability given to the current symbol's follower from the last follower
+alone and from every symbol so far](../scripts/tasks/illustrations/successor_task.png)
+
+The figure shows one trial as both tasks code it. It is drawn from the task's own
+code by `scripts/tasks/illustrations/plot_successor_task.py`; `--params` takes the
+name fragments below (e.g. `--params K5_p90`).
+
+| Name fragment | Sets | Default |
+|---|---|---|
+| `_K<symbols>` | number of symbols, 2 to 8 | 4 |
+| `_p<percent>` | `p_follow` | 0.8 (`_p80`) |
+| `_T<steps>` | sequence length | 32 |
+
+`p` is the decimal point (`_p87p5`); the fragments go in any order after `succ_sym`
+or `succ_pair`. With `K` symbols the network has `2K` input channels and `K` outputs.
+
+The network has one output per symbol. The loss is the cross-entropy at every step.
+The training loop plots the cross-entropy; the console's accuracy columns show the
+fraction of steps whose largest output names the next symbol. Every validation
+record also prints that fraction for two kinds of step: `new`, where the symbol
+appears for the first time in its trial, and `seen`, where it appeared before. The
+plot-data file holds them as `runs__<rule>__valid_new` and `runs__<rule>__valid_seen`.
+
+Scores on these tasks are read against two reference predictors. Both use only the
+symbols, so they apply to both tasks:
+
+| Predictor | What it uses | Accuracy | Cross-entropy | Accuracy on `new` / `seen` steps |
+|---|---|---|---|---|
+| last follower | what followed the current symbol the last time it appeared; a guess before that | 0.688 | 0.909 nats | 0.250 / 0.747 |
+| optimal filter | every symbol so far, with the true `p_follow`: the posterior over all 24 tables | 0.782 | 0.686 nats | 0.403 / 0.834 |
+
+The values are for the defaults, over 200,000 trials. Guessing scores 0.25 and
+1.386 nats. An observer who knew the table from the start would score 0.85 and
+0.588 nats, and no predictor that sees the same history has a lower expected
+cross-entropy than the optimal filter. Between the two rows lies what there is to
+gain from combining repeated sightings of a pair and from the table being a
+permutation: a follower that one symbol has taken is unlikely to be another
+symbol's. That is how the optimal filter is right on 40 % of the `new` steps. Its
+accuracy is 0.25 at the first step, 0.73 at step 4, 0.80 at step 8 and 0.85 at the
+last step.
+
+`train_mpn.py` scores both predictors on the run's own held-out set. It prints them
+under the header, draws them as dashed lines in both panels of the figure, and
+saves them as `task_params.reference` in `config.json` and as `reference_names`,
+`reference_accuracy` and `reference_loss` in the `.npz`. On the default held-out
+set (384 trials, `valid_seed` 1234) they are 0.687 / 0.911 nats and 0.782 /
+0.692 nats.
+
+More symbols, a longer trial or another `p_follow` move the levels. Each cell is
+accuracy / cross-entropy in nats:
+
+| Task name | Symbols | `p_follow` | Steps | Last follower | Optimal filter | Table known from the start | Trials |
+|---|---|---|---|---|---|---|---|
+| `succ_sym` | 4 | 0.8 | 32 | 0.688 / 0.909 | 0.782 / 0.686 | 0.850 / 0.588 | 200,000 |
+| `succ_sym_T64` | 4 | 0.8 | 64 | 0.709 / 0.893 | 0.816 / 0.638 | 0.850 / 0.588 | 100,000 |
+| `succ_sym_p90` | 4 | 0.9 | 32 | 0.806 / 0.612 | 0.864 / 0.444 | 0.925 / 0.349 | 100,000 |
+| `succ_sym_p70` | 4 | 0.7 | 32 | 0.584 / 1.104 | 0.701 / 0.879 | 0.775 / 0.780 | 100,000 |
+| `succ_sym_K6_T48` | 6 | 0.8 | 48 | 0.649 / 1.144 | 0.753 / 0.852 | 0.833 / 0.719 | 20,000 |
+| `succ_sym_K8_T64` | 8 | 0.8 | 64 | 0.63 / 1.32 | 0.74 / 0.97 | 0.825 / 0.804 | 1,000 |
+
+The optimal filter weighs every table, and `K` symbols have `K!` of them, which is
+why `K` stops at 8. With 8 symbols, scoring the default held-out set of 384 trials
+of 32 steps took about 16 s, once at the start of a run; with 4 symbols it takes
+well under a second.
+
+The setup is saved in `task_params` (`variant`, `n_symbols`, `p_follow`, `seq_len`,
+`valid_seed`). `optimal_probabilities`, `last_follower_probabilities` and `score` in
+the task module compute the reference predictors for any trials.
 
 ## Activation function
 
@@ -457,4 +565,8 @@ training loop don't change. A task may also define `reference(task_params,
 train_params)`, the scores of fixed predictors on its held-out set as
 `{name: {"accuracy": .., "loss": ..}}`; the training loop then prints them under the
 header, draws them as dashed lines on the figure and saves them in the `.npz` (the
-repeat/alternate tasks do this).
+repeat/alternate and successor tasks do this). A task may also define
+`query_accuracy(output, labels, inputs)`, the validation accuracy split by kind of
+step as `{kind: accuracy}`; the training loop prints it with every validation record
+and saves one `valid_<kind>` curve per kind (two-hop recall and the successor tasks
+do this).

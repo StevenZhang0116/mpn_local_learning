@@ -39,8 +39,8 @@ Readout gradients are always exact. `--mp-type mult` (default) uses
   BPTT-vs-local over N seeds) and `train_common.py` (shared train/plot machinery).
 - `scripts/tasks/` — the task adapters: `tasks.py` (registry, ring tasks, sequential
   MNIST), `adding_tasks.py`, `associative_recall_tasks.py`,
-  `nonlinear_system_tasks.py` and `repeat_alternate_tasks.py`; `illustrations/` holds
-  the scripts that draw a task and the figures they write.
+  `nonlinear_system_tasks.py`, `repeat_alternate_tasks.py` and `successor_tasks.py`;
+  `illustrations/` holds the scripts that draw a task and the figures they write.
 - `scripts/analysis/` — analyses that train: `embedding_credit_paths.py` (which
   Hebbian writes must carry credit to the input embedding) and `top1_chains.py` (a
   `fixed_random_top1` network trained as the independent chains it is);
@@ -78,8 +78,9 @@ Install the dependencies with `pip install -r requirements.txt`.
 `--task` takes a ring-task name (`delaygo`, `contextdelaydm1`, …), `seqmnist` /
 `seqmnist_pixel`, `adding` / `adding_L<len>_m<marks>`, `twohop` /
 `twohop_K<symbols>_d<delay>`, `wh_mid` / `wh_out` (nonlinear system
-identification), or `repalt_sym` / `repalt_trans` (a hidden state inferred from
-repeats and alternations). `--hidden` sets the MP
+identification), `repalt_sym` / `repalt_trans` (a hidden state inferred from
+repeats and alternations), or `succ_sym` / `succ_pair` (the next symbol under a
+table of followers that is hidden and new in every trial). `--hidden` sets the MP
 stack (one width per MP layer). `--activation` sets the activation of the input
 embedding and the MP layers (`tanh` by default; `relu`, `softplus`, `sigmoid`,
 `linear`). Every rule in a command starts from the same
@@ -197,6 +198,13 @@ For the `repalt_sym` / `repalt_trans` tasks the log and the figure carry two
 reference levels, scored on the run's held-out set: the latest transition alone and
 the optimal filter. See
 [docs/training_and_outputs.md](docs/training_and_outputs.md#repeat-or-alternate-inferring-a-hidden-state).
+
+The `succ_sym` / `succ_pair` tasks carry two reference levels in the same way: the
+last follower of the current symbol alone, and the optimal filter. Their log also
+reports the validation accuracy on `new` steps (the symbol appears for the first time
+in its trial) and on `seen` steps, saved as `runs__<rule>__valid_new` and
+`runs__<rule>__valid_seen`. See
+[docs/training_and_outputs.md](docs/training_and_outputs.md#which-symbol-comes-next-a-table-learned-within-the-trial).
 
 ```bash
 python scripts/training/train_mpn.py --net dmpn --task wh_mid --hidden 16 16 \

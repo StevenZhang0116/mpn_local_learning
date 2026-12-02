@@ -27,7 +27,11 @@ The repeat/alternate tasks (repalt_sym / repalt_trans) are checked for the proce
 that generates the trials, for the optimal filter (by hand and against the posterior
 summed over every state path), for the pairing of the two variants, for the scoring
 of every step but the first, and for the reference scores recorded with a run.
-The two-hop, nonlinear-system and repeat/alternate illustration scripts
+The successor tasks (succ_sym / succ_pair) are checked for the process that generates
+the trials, for the two reference predictors (by hand, and the optimal filter against
+the definition summed over every table), for the pairing of the two variants, for the
+split of the accuracy into new and seen symbols, and for the recorded reference scores.
+The two-hop, nonlinear-system, repeat/alternate and successor illustration scripts
 (scripts/tasks/illustrations) are checked for the examples they draw and for writing
 their figures.
 
@@ -374,8 +378,7 @@ def test_wh_illustration():
 
 def test_wh_task():
     print("── NonlinearSystemTask (wh_mid / wh_out) ──")
-    from nonlinear_system_tasks import (NonlinearSystemTask, wh_system, lagged_inputs,
-                                        fit_fir, fir_predict)
+    from nonlinear_system_tasks import NonlinearSystemTask, wh_system, lagged_inputs, fir_predict
 
     # The two recurrences by hand on two steps (alpha = beta = 0.5, gain = 1): the
     # same two inputs in either order. 'out' is linear up to the final tanh, so the
@@ -471,7 +474,7 @@ def test_wh_task():
     check("FIR fit reproducible", np.array_equal(w, w2) and c == c2 and w.shape == (64,))
     check("lagged inputs hold x_{t-k}, zero before the trial",
           np.array_equal(lagged_inputs(x2, 2), [[[2, 0], [0, 2]], [[0, 0], [2, 0]]]))
-    xv, yv = v1[0][..., 0].numpy().astype(np.float64), v1[1][..., 0].numpy().astype(np.float64)
+    xv = v1[0][..., 0].numpy().astype(np.float64)
     check("torch and numpy FIR predictions agree",
           np.allclose(mid.fir_predict(v1[0].double())[..., 0].numpy(), fir_predict(xv, w, c), atol=1e-10)
           and tuple(mid.fir_predict(v1[0]).shape) == (96, 64, 1)
@@ -699,6 +702,280 @@ def test_repalt_illustration():
         check("illustration repalt: the script writes its figure", os.path.getsize(written) > 10_000)
 
 
+def _next_symbol_by_enumeration(symbol, n_symbols, p_follow):
+    """The probability of each next symbol at every step of ONE trial, straight from the
+    definition: the probability of the symbols so far followed by that symbol, over the
+    probability of the symbols so far, each summed over every table. (T, K)."""
+    K = int(n_symbols)
+    free = (1.0 - p_follow) / K
+    tables = list(itertools.permutations(range(K)))
+
+    def probability(sequence):
+        total = 0.0
+        for table in tables:
+            prob = 1.0 / K                                   # the first symbol
+            for before, after in zip(sequence[:-1], sequence[1:]):
+                prob *= free + (p_follow if table[before] == after else 0.0)
+            total += prob / len(tables)
+        return total
+
+    out = np.zeros((len(symbol) - 1, K))
+    for t in range(len(symbol) - 1):
+        so_far = [int(s) for s in symbol[:t + 1]]
+        for v in range(K):
+            out[t, v] = probability(so_far + [v]) / probability(so_far)
+    return out
+
+
+def test_succ_task():
+    print("── SuccessorTask (succ_sym / succ_pair) ──")
+    from successor_tasks import (SuccessorTask, successor_generator, seen_before,
+                                 last_follower_probabilities, optimal_probabilities, score,
+                                 MAX_SYMBOLS)
+
+    # The generator: the three arrays agree with each other and follow the stated process.
+    drawn = successor_generator(20000, 32, 4, 0.8, rng=np.random.RandomState(0))
+    table, symbol, followed = drawn["table"], drawn["symbol"], drawn["followed"]
+    check("generator: shapes and values",
+          table.shape == (20000, 4) and symbol.shape == followed.shape == (20000, 33)
+          and set(np.unique(symbol)) == {0, 1, 2, 3} and followed.dtype == bool)
+    check("every table is a permutation of the symbols, and all 24 of them are drawn",
+          bool((np.sort(table, axis=1) == np.arange(4)).all())
+          and len({tuple(row) for row in table}) == 24)
+    own = float((table == np.arange(4)).mean())
+    check("a symbol is its own follower in 1/4 of the tables", abs(own - 0.25) < 0.01, f"{own:.3f}")
+    follower = np.take_along_axis(table, symbol[:, :-1], axis=1)      # of the symbol shown at each step
+    check("a symbol marked 'followed' is the follower of the one before; the first never is",
+          bool((symbol[:, 1:] == follower)[followed[:, 1:]].all()) and not followed[:, 0].any())
+    rate = float(followed[:, 1:].mean())
+    check("the follower is produced with probability 0.8", abs(rate - 0.8) < 0.005, f"{rate:.4f}")
+    free = np.bincount(symbol[:, 1:][~followed[:, 1:]], minlength=4)
+    first = np.bincount(symbol[:, 0], minlength=4)
+    check("the other draws, and the first symbol, are uniform over the 4 symbols",
+          np.abs(free / free.sum() - 0.25).max() < 0.01 and np.abs(first / 20000 - 0.25).max() < 0.015,
+          f"{np.round(free / free.sum(), 3)} / {np.round(first / 20000, 3)}")
+    hit = float((symbol[:, 1:] == follower).mean())
+    check("the next symbol is the follower on 0.8 + 0.2/4 = 0.85 of the steps",
+          abs(hit - 0.85) < 0.005, f"{hit:.4f}")
+    pairs = np.zeros((4, 4))
+    np.add.at(pairs, (symbol[:, :-1], symbol[:, 1:]), 1)
+    pairs /= pairs.sum(axis=1, keepdims=True)
+    check("over trials every symbol is followed by each of the 4 equally often (nothing to learn across trials)",
+          np.abs(pairs - 0.25).max() < 0.02, f"largest deviation {np.abs(pairs - 0.25).max():.4f}")
+    check("seen_before by hand: True from a symbol's second appearance on",
+          seen_before(np.array([[0, 1, 0, 2, 1, 3]]), 4).tolist() == [[False, False, True, False, True]])
+
+    # The last follower, by hand: 4 symbols and p_follow 0.8 put 0.8 * 0.85 + 0.05 = 0.73
+    # on the remembered follower and 0.09 on each of the others.
+    by_hand = last_follower_probabilities(np.array([[0, 1, 0, 2, 0, 1, 3]]), 4, 0.8)[0]
+    expected = np.full((6, 4), 0.25)                          # steps 0, 1, 3: a first appearance
+    expected[[2, 4, 5]] = 0.09
+    expected[2, 1] = expected[4, 2] = expected[5, 0] = 0.73   # 0 then 1; 0 then 2 (the later one); 1 then 0
+    check("last follower by hand: a guess at a first appearance, then 0.73 on what followed the symbol last time",
+          np.allclose(by_hand, expected, atol=1e-12), f"{np.round(by_hand, 3).tolist()}")
+
+    # The optimal filter, by hand: 3 symbols and p_follow 0.7 weigh a table by 0.8 if it
+    # has the pair just seen and by 0.1 if not. After "0 then 1" the six tables weigh
+    # 0.8 (two of them) and 0.1 (four), so the follower of 1 is 0 or 2 with probability
+    # 0.45 each and 1 itself with 0.1. After "1 then 2" the follower of 2 is 0 with
+    # probability 65/83 and 1 or 2 with 9/83 each.
+    by_hand = optimal_probabilities(np.array([[0, 1, 2, 0]]), 3, 0.7)[0]
+    expected = [[1 / 3, 1 / 3, 1 / 3], [0.415, 0.17, 0.415],
+                [0.1 + 0.7 * 65 / 83, 0.1 + 0.7 * 9 / 83, 0.1 + 0.7 * 9 / 83]]
+    check("optimal filter by hand: a follower another symbol has taken is less likely",
+          np.allclose(by_hand, expected, atol=1e-12), f"{np.round(by_hand, 4).tolist()}")
+    short = successor_generator(6, 7, 4, 0.7, rng=np.random.RandomState(2))["symbol"]
+    enumerated = np.stack([_next_symbol_by_enumeration(row, 4, 0.7) for row in short])
+    check("optimal filter = the definition, summed over every table",
+          np.allclose(optimal_probabilities(short, 4, 0.7), enumerated, atol=1e-10))
+    many = successor_generator(60, 4, MAX_SYMBOLS, 0.8, rng=np.random.RandomState(4))["symbol"]
+    check(f"optimal filter with {MAX_SYMBOLS} symbols: 60 trials at once (two chunks) = 20 at a time",
+          np.allclose(optimal_probabilities(many, MAX_SYMBOLS, 0.8),
+                      np.concatenate([optimal_probabilities(many[i:i + 20], MAX_SYMBOLS, 0.8)
+                                      for i in range(0, 60, 20)]), atol=1e-12))
+    p_last, p_optimal = last_follower_probabilities(symbol, 4, 0.8), optimal_probabilities(symbol, 4, 0.8)
+    check("both predictors give probabilities that sum to 1 at every step",
+          np.allclose(p_last.sum(-1), 1.0, atol=1e-12) and np.allclose(p_optimal.sum(-1), 1.0, atol=1e-12))
+    s_last, s_optimal = score(p_last, symbol), score(p_optimal, symbol)
+    check("last follower scores about 0.69 and 0.91 nats at the defaults",
+          0.675 < s_last["accuracy"] < 0.705 and 0.89 < s_last["loss"] < 0.925,
+          f"{s_last['accuracy']:.3f}, {s_last['loss']:.3f} nats")
+    check("optimal filter scores about 0.78 and 0.69 nats at the defaults",
+          0.77 < s_optimal["accuracy"] < 0.795 and 0.67 < s_optimal["loss"] < 0.70,
+          f"{s_optimal['accuracy']:.3f}, {s_optimal['loss']:.3f} nats")
+    known = -(0.85 * math.log(0.85) + 0.15 * math.log(0.05))      # the table known from the start
+    check("the optimal filter lies between guessing (ln 4) and the table known from the start (0.59 nats)",
+          known < s_optimal["loss"] < s_last["loss"] < math.log(4) and abs(known - 0.5875) < 1e-3)
+    wrong = [score(optimal_probabilities(symbol, 4, p), symbol)["loss"] for p in (0.6, 0.95)]
+    check("a filter with the wrong p_follow scores a higher cross-entropy",
+          s_optimal["loss"] < min(wrong), f"{s_optimal['loss']:.4f} < {wrong[0]:.4f}, {wrong[1]:.4f}")
+    tiny = score(np.array([[[0.5, 0.3, 0.2], [0.4, 0.4, 0.2], [1 / 3, 1 / 3, 1 / 3], [0.6, 0.3, 0.1]]]),
+                 np.array([[2, 0, 1, 2, 1]]))
+    by_hand = -(math.log(0.5) + math.log(0.4) + math.log(1 / 3) + math.log(0.3)) / 4
+    check("score: a step counts as one part in as many symbols as share the largest probability",
+          abs(tiny["accuracy"] - (1 + 1 / 2 + 1 / 3 + 0) / 4) < 1e-12 and abs(tiny["loss"] - by_hand) < 1e-12)
+
+    # Task hooks: widths, recorded setup, batch layout, the pairing of the variants.
+    sym, pair = SuccessorTask("sym"), SuccessorTask("pair")
+    check("defaults", (sym.n_symbols, sym.p_follow, sym.seq_len, sym.feat_dim, sym.n_output)
+          == (4, 0.8, 32, 8, 4))
+    tp, trp, npar = sym.init_params({"dt": 40}, {"valid_n_batch": 96}, {"n_neurons": [5, 20, 7]})
+    tp_p, _, npar_p = pair.init_params({"dt": 40}, {"valid_n_batch": 96}, {"n_neurons": [5, 20, 7]})
+    check("init_params net widths, the same for both variants",
+          npar["n_neurons"] == npar_p["n_neurons"] == [8, 20, 4] and npar["prefs"] is None,
+          f"n_neurons={npar['n_neurons']}")
+    check("init_params records the task",
+          (tp["variant"], tp["n_symbols"], tp["p_follow"], tp["seq_len"], tp["valid_seed"])
+          == ("sym", 4, 0.8, 32, 1234) and tp_p["variant"] == "pair")
+    for label, kwargs in (("an unknown variant", {"variant": "trans"}), ("1 symbol", {"n_symbols": 1}),
+                          (f"{MAX_SYMBOLS + 1} symbols", {"n_symbols": MAX_SYMBOLS + 1}),
+                          ("p_follow 0", {"p_follow": 0.0}), ("p_follow 1", {"p_follow": 1.0}),
+                          ("1 step", {"seq_len": 1})):
+        try:
+            SuccessorTask(**kwargs)
+            rejected = False
+        except ValueError:
+            rejected = True
+        check(f"SuccessorTask rejects {label}", rejected)
+
+    np.random.seed(3); xs, ys, ms = sym.train_batch(tp, trp, 8, "cpu", torch.float32)
+    np.random.seed(3); xp, yp, mp_ = pair.train_batch(tp_p, trp, 8, "cpu", torch.float32)
+    np.random.seed(3); xr, yr, _ = sym.train_batch(tp, trp, 8, "cpu", torch.float32)
+    check("train batch shape",
+          tuple(xs.shape) == (8, 32, 8) and tuple(ys.shape) == tuple(ms.shape) == (8, 32, 4),
+          f"x={tuple(xs.shape)} y={tuple(ys.shape)} mask={tuple(ms.shape)}")
+    check("every step is scored (all outputs)", bool((ms == 1).all()))
+    check("the target is one-hot at every step", bool((ys.sum(-1) == 1).all()))
+    check("succ_sym shows one symbol per step on channels 0-3 and leaves channels 4-7 blank",
+          bool((xs[..., :4].sum(-1) == 1).all()) and float(xs[..., 4:].abs().sum()) == 0.0)
+    check("the target of a step is the symbol shown at the next step", torch.equal(ys[:, :-1], xs[:, 1:, :4]))
+    check("train batch deterministic per np-seed", torch.equal(xs, xr) and torch.equal(ys, yr))
+    check("same seed: succ_pair shows the same current symbol, and on channels 4-7 the symbol of the step before",
+          torch.equal(xp[..., :4], xs[..., :4]) and torch.equal(xp[:, 1:, 4:], xs[:, :-1, :4]))
+    check("succ_pair: channels 4-7 are blank at the first step", float(xp[:, 0, 4:].abs().sum()) == 0.0)
+    check("same seed: the two variants share targets and mask",
+          torch.equal(ys, yp) and torch.equal(ms, mp_))
+    two = SuccessorTask("pair", seq_len=2).train_batch(tp_p, trp, 5, "cpu", torch.float32)
+    check("the shortest trial (2 steps)",
+          tuple(two[0].shape) == (5, 2, 8) and float(two[2].sum()) == 5 * 2 * 4)
+
+    # Held-out set: fixed, independent of the training RNG, shared by the variants.
+    before = np.random.get_state()[1].copy()
+    v = sym.valid_batch(tp, trp, "cpu", torch.float32)
+    check("valid batch does not consume np.random", np.array_equal(before, np.random.get_state()[1]))
+    np.random.seed(11)
+    v2 = SuccessorTask("sym").valid_batch(tp, trp, "cpu", torch.float32)
+    vp = pair.valid_batch(tp_p, trp, "cpu", torch.float32)
+    check("valid batch has valid_n_batch trials", tuple(v[0].shape) == (96, 32, 8))
+    check("valid batch fixed across calls and task instances",
+          torch.equal(v[0], v2[0]) and torch.equal(v[1], v2[1]))
+    check("valid batch: the same trials for both variants",
+          torch.equal(v[1], vp[1]) and torch.equal(v[2], vp[2])
+          and torch.equal(v[0][..., :4], vp[0][..., :4])
+          and torch.equal(vp[0][:, 1:, 4:], v[0][:, :-1, :4]))
+    other = sym.valid_batch({**tp, "valid_seed": 99}, trp, "cpu", torch.float32)
+    check("valid_seed selects the held-out set", not torch.equal(v[0], other[0]))
+
+    # The recorded reference scores are what the task's own loss and accuracy give the
+    # two predictors, with the symbols read off the held-out batch itself: its inputs,
+    # then its last target. accuracy() takes the first of several equal logits, so it is
+    # asked about the steps with a single largest probability; a step where several
+    # symbols share the largest counts as one part in as many, as in score().
+    x_v, y_v, m_v = (part.double() for part in vp)
+    shown = torch.cat([x_v[..., :4].argmax(-1), y_v[:, -1:].argmax(-1)], dim=1).numpy()
+    for name, probabilities in (("last follower", last_follower_probabilities(shown, 4, 0.8)),
+                                ("optimal filter", optimal_probabilities(shown, 4, 0.8))):
+        log_p = torch.log(torch.as_tensor(probabilities))
+        loss = float(mpn.masked_cross_entropy_loss_and_grad(log_p, y_v, m_v)[0])
+        top = np.isclose(probabilities, probabilities.max(-1, keepdims=True), rtol=0.0, atol=1e-9)
+        single = top.sum(-1) == 1
+        on_single = pair.accuracy(None, log_p, y_v, m_v * torch.as_tensor(single)[..., None], x_v)
+        shared = ((top & (y_v.numpy() > 0)).sum(-1) / top.sum(-1))[~single].sum()
+        accuracy = (on_single * single.sum() + shared) / single.size
+        recorded = tp["reference"][name]
+        check(f"recorded reference '{name}' = the task's loss and accuracy for that predictor",
+              abs(recorded["loss"] - loss) < 1e-9 and abs(recorded["accuracy"] - accuracy) < 1e-6,
+              f"accuracy {recorded['accuracy']:.4f}, loss {recorded['loss']:.4f} nats")
+    check("both variants record the same reference scores, optimal filter ahead",
+          tp_p["reference"] == tp["reference"] == sym.reference(tp, trp)
+          and list(tp["reference"]) == ["last follower", "optimal filter"]
+          and tp["reference"]["optimal filter"]["loss"] < tp["reference"]["last follower"]["loss"]
+          and tp["reference"]["optimal filter"]["accuracy"] > tp["reference"]["last follower"]["accuracy"])
+
+    # accuracy: the fraction of steps; query_accuracy: the same, split by whether the
+    # symbol of the step has appeared before in its trial.
+    wrong = torch.roll(v[1], shifts=1, dims=-1)          # another symbol at every step
+    check("accuracy(perfect) = 1, accuracy(all wrong) = 0",
+          sym.accuracy(None, v[1], v[1], v[2], v[0]) == 1.0
+          and sym.accuracy(None, wrong, v[1], v[2], v[0]) == 0.0)
+    half = v[1].clone(); half[:48] = wrong[:48]
+    check("accuracy is the fraction of steps",
+          abs(sym.accuracy(None, half, v[1], v[2], v[0]) - 0.5) < 1e-6)
+    seen = torch.as_tensor(seen_before(shown, 4))
+    only_seen = torch.where(seen[..., None], v[1], wrong)      # right exactly where the symbol was seen before
+    for variant, batch in (("sym", v), ("pair", vp)):
+        split = SuccessorTask(variant).query_accuracy(only_seen, batch[1], batch[0])
+        check(f"query_accuracy (succ_{variant}) separates first appearances from later ones",
+              split == {"new": 0.0, "seen": 1.0}, str(split))
+    check("the first step is always 'new', and most steps are 'seen'",
+          not bool(seen[:, 0].any()) and 0.8 < float(seen.float().mean()) < 0.95,
+          f"seen on {float(seen.float().mean()):.3f} of the steps")
+    no_repeat = torch.eye(8)[None, [0, 1, 2]]                 # one trial: symbols 0, 1, 2
+    absent = sym.query_accuracy(torch.eye(4)[None, [1, 2, 3]], torch.eye(4)[None, [1, 2, 3]], no_repeat)
+    check("query_accuracy gives nan for an absent kind",
+          absent["new"] == 1.0 and math.isnan(absent["seen"]), str(absent))
+    pool_x, pool_y, _ = sym._make_batch({"symbol": symbol[:4000]}, "cpu", torch.float64)
+    split = sym.query_accuracy(torch.log(torch.as_tensor(p_optimal[:4000])), pool_y, pool_x)
+    check("the optimal filter is right on about 0.4 of the 'new' steps and 0.83 of the 'seen' ones",
+          0.36 < split["new"] < 0.45 and 0.82 < split["seen"] < 0.85,
+          f"new {split['new']:.3f}, seen {split['seen']:.3f}")
+
+
+def test_succ_illustration():
+    """scripts/tasks/illustrations/plot_successor_task.py: the trial it draws is the
+    task's own, shown as both tasks code it, and the script writes its figure."""
+    from successor_tasks import last_follower_probabilities, optimal_probabilities, seen_before
+    module, path = _load_illustration("plot_successor_task")
+    data = module.example(n_pool=400)
+    sym, pair = data["tasks"]["sym"], data["tasks"]["pair"]
+    trial = sym._sample(1, np.random.RandomState(1))
+    check("illustration succ: the trial is the task's own (seed 1 by default)",
+          (sym.variant, pair.variant) == ("sym", "pair")
+          and all(np.array_equal(data[key], trial[key][0]) for key in ("table", "symbol", "followed")))
+    for variant, task in data["tasks"].items():
+        inputs, labels, _ = task._make_batch(trial, "cpu", torch.float64)
+        check(f"illustration succ_{variant}: the drawn input and target are the task's",
+              np.array_equal(data["inputs"][variant], inputs[0].numpy())
+              and np.array_equal(data["target"], labels[0].numpy()))
+    follower = trial["table"][0][trial["symbol"][0, :-1]]
+    check("illustration succ: 'seen' and 'follows' are read off the trial",
+          np.array_equal(data["seen"], seen_before(trial["symbol"], 4)[0])
+          and np.array_equal(data["follows"], trial["symbol"][0, 1:] == follower))
+    check("illustration succ: the example has every symbol, and steps whose next symbol is not the follower",
+          set(data["symbol"][:-1]) == {0, 1, 2, 3} and 2 <= int((~data["follows"]).sum()) <= 10)
+    for key, probabilities in (("p_optimal", optimal_probabilities(trial["symbol"], 4, 0.8)),
+                               ("p_last", last_follower_probabilities(trial["symbol"], 4, 0.8))):
+        check(f"illustration succ: {key} is what the task's reference predictor gives the follower",
+              np.allclose(data[key], probabilities[0][np.arange(32), follower], rtol=0, atol=1e-12))
+    check("illustration succ: the optimal filter beats the last follower on the pool",
+          data["pool"]["optimal filter"]["loss"] < data["pool"]["last follower"]["loss"]
+          and data["pool"]["optimal filter"]["accuracy"] > data["pool"]["last follower"]["accuracy"])
+    other = module.example("K5_p90_T24", n_pool=16)
+    check("illustration succ: --params builds both tasks from the task-name fragments",
+          all((other["tasks"][v].n_symbols, other["tasks"][v].p_follow, other["tasks"][v].seq_len)
+              == (5, 0.9, 24) for v in ("sym", "pair"))
+          and other["symbol"].shape == (25,) and other["inputs"]["pair"].shape == (24, 10))
+    check("illustration succ: default output names",
+          module.default_output().name == "successor_task.png"
+          and module.default_output("K5_p90").name == "successor_task_K5_p90.png"
+          and module.default_output().parent == path.parent)
+    with tempfile.TemporaryDirectory() as directory:
+        written = module.main(["--output", os.path.join(directory, "succ.png")])
+        check("illustration succ: the script writes its figure", os.path.getsize(written) > 10_000)
+        written = module.main(["--params", "K6_T20", "--output", os.path.join(directory, "succ6.png")])
+        check("illustration succ: it also draws 6 symbols", os.path.getsize(written) > 10_000)
+
+
 def test_registry():
     print("── registry (make_task / acc_label_for) ──")
     check("seqmnist -> SeqMNISTTask row",
@@ -773,6 +1050,28 @@ def test_registry():
         check(f"malformed name {bad} is rejected", rejected)
     check("acc_label / metric repalt", tasks.acc_label_for("repalt_sym") == "cross-entropy (nats)"
           and tasks.metric_for("repalt_trans") == "loss")
+    succ = tasks.make_task("succ_sym")
+    check("succ_sym -> SuccessorTask (4 symbols, p_follow=0.8, T=32)",
+          isinstance(succ, tasks.SuccessorTask)
+          and (succ.variant, succ.n_symbols, succ.p_follow, succ.seq_len) == ("sym", 4, 0.8, 32))
+    check("succ_pair -> the 'pair' variant", tasks.make_task("succ_pair").variant == "pair")
+    parsed = tasks.make_task("succ_pair_T48_K5_p90")
+    check("succ_pair_T48_K5_p90 parses length/symbols/p_follow",
+          (parsed.variant, parsed.n_symbols, parsed.p_follow, parsed.seq_len, parsed.feat_dim)
+          == ("pair", 5, 0.9, 48, 10))
+    check("succ_sym_p87p5 reads 'p' as the decimal point",
+          tasks.make_task("succ_sym_p87p5").p_follow == 0.875)
+    for bad in ("succ", "succ_foo", "succ_sym_x3", "succ_sym_K", "succ_sym_K4_K5", "succ_sym_K3p5",
+                "succ_sym_T3p5", "succ_sym_K1", "succ_sym_K9", "succ_sym_p0", "succ_sym_p100",
+                "succ_sym_T1"):
+        try:
+            tasks.make_task(bad)
+            rejected = False
+        except ValueError:
+            rejected = True
+        check(f"malformed name {bad} is rejected", rejected)
+    check("acc_label / metric succ", tasks.acc_label_for("succ_sym") == "cross-entropy (nats)"
+          and tasks.metric_for("succ_pair") == "loss")
     check("ring task -> MultiTaskAdapter",
           isinstance(tasks.make_task("delaygo"), tasks.MultiTaskAdapter))
     check("acc_label seqmnist", tasks.acc_label_for("seqmnist") == "classification accuracy (%)")
@@ -941,6 +1240,51 @@ def test_integration_repalt():
                   and all(bool(torch.isfinite(p).all()) for p in params))
 
 
+def test_integration_succ():
+    print("── integration: successor tasks, cross-entropy at every step ──")
+    start = {}
+    for name in ("succ_sym_T12", "succ_pair_T12"):
+        t = tasks.make_task(name)
+        tp, trp, _ = t.init_params({"dt": 40}, {"valid_n_batch": 32}, {"n_neurons": [1, 16, 16, 1]})
+        np.random.seed(0)
+        xb, yb, mb = t.train_batch(tp, trp, 16, "cpu", torch.float32)
+        target = yb.argmax(-1)
+        cases = [("MPN (2 MP layers)", "dmpn", mpn.DeepMultiPlasticNet, rule, ("W", "W1", "W_output"))
+                 for rule in ("bptt", "local_direct", "local_diag_rflo")]
+        cases += [(label, "vanilla", cls, rule, ("W_input", "W_rec", "W_output"))
+                  for label, cls in (("RNN", rnn.LeakyRNN), ("GRU", gru.GRU))
+                  for rule in ("bptt", "local_diag_rflo")]
+        for label, net_type, cls, rule, keys in cases:
+            torch.manual_seed(0); np.random.seed(0)
+            npar = _net_params(net_type, t.feat_dim, 16, t.n_output)
+            if net_type == "dmpn":
+                npar["n_neurons"] = [t.feat_dim, 16, 16, t.n_output]      # embedding + two MP layers
+            npar["learning_rule"] = rule
+            net = cls(npar, verbose=False).to(torch.float32)
+            net.learning_rule = rule
+            params = [p for p in net.parameters() if p.requires_grad]
+            before = [p.detach().clone() for p in params]
+            if (label, rule) == ("MPN (2 MP layers)", "bptt"):
+                start[name] = before
+            opt = torch.optim.Adam(params, lr=1e-3)
+            opt.zero_grad()
+            g = net.sequence_gradients(xb, yb, mb, loss_and_grad=t.loss_and_grad)
+            ce = F.cross_entropy(g["outputs"].reshape(-1, t.n_output), target.reshape(-1))
+            check(f"{name} {label} {rule}: loss is the cross-entropy over every step",
+                  abs(float(g["loss"]) - float(ce)) < 1e-5, f"{float(g['loss']):.4f} vs {float(ce):.4f}")
+            check(f"{name} {label} {rule}: gradients finite and nonzero ({', '.join(keys)})",
+                  all(bool(torch.isfinite(g[k]).all()) and float(g[k].abs().sum()) > 0 for k in keys))
+            opt.step()
+            if net.param_clamping:
+                net.param_clamp()
+            check(f"{name} {label} {rule}: the update changes the parameters and keeps them finite",
+                  any(not torch.equal(p, b) for p, b in zip(params, before))
+                  and all(bool(torch.isfinite(p).all()) for p in params))
+    check("the same seed builds the same network for succ_sym and succ_pair",
+          len(start["succ_sym_T12"]) == len(start["succ_pair_T12"])
+          and all(torch.equal(a, b) for a, b in zip(start["succ_sym_T12"], start["succ_pair_T12"])))
+
+
 if __name__ == "__main__":
     print("=" * 68)
     check_seqmnist_task("row", 28, 28)
@@ -952,12 +1296,15 @@ if __name__ == "__main__":
     test_wh_illustration()
     test_repalt_task()
     test_repalt_illustration()
+    test_succ_task()
+    test_succ_illustration()
     test_registry()
     test_integration_seqmnist()
     test_integration_adding()
     test_integration_wh()
     test_integration_twohop()
     test_integration_repalt()
+    test_integration_succ()
     print("=" * 68)
     print(f"{'ALL TASK TESTS PASSED' if FAIL == 0 else f'{FAIL} CHECK(S) FAILED'}  "
           f"({PASS} passed, {FAIL} failed)")
