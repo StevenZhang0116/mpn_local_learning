@@ -43,9 +43,10 @@ Readout gradients are always exact. `--mp-type mult` (default) uses
   `illustrations/` holds the scripts that draw a task and the figures they write.
 - `scripts/analysis/` — analyses that train: `embedding_credit_paths.py` (which
   Hebbian writes must carry credit to the input embedding) and `top1_chains.py` (a
-  `fixed_random_top1` network trained as the independent chains it is);
-  `illustrations/` holds the script that draws such a network as its chains, and the
-  figure it writes.
+  `fixed_random_top1` network trained as the independent chains it is); and one that
+  reads saved networks: `contextdelaydm_errors.py` (where the angle accuracy of a
+  `contextdelaydm` run is lost). `illustrations/` holds the script that draws a
+  `fixed_random_top1` network as its chains, and the figure it writes.
 - `notebooks/` — standalone analysis scripts (trained-network figures, gradient and
   trace diagnostics, MPN-vs-RNN curves).
 - `tests/` — rule-correctness and integration tests; see [tests/README.md](tests/README.md).
@@ -226,3 +227,4 @@ python scripts/training/train_mpn.py --net dmpn --task wh_mid --hidden 16 16 \
 | `--mp-input-norm rms`: equations, trace-gain measurements | [docs/mp_input_norm.md](docs/mp_input_norm.md) |
 | Analysis and diagnostic scripts in `notebooks/` and `scripts/analysis/` | [docs/analysis_scripts.md](docs/analysis_scripts.md) |
 | Two-hop recall under `fixed_random_top1`: steps, chains and initial scale, from chain-model runs | [docs/fixed_random_top1_twohop.md](docs/fixed_random_top1_twohop.md) |
+| `contextdelaydm1`: where the angle accuracy is lost, from the networks five runs saved | [docs/contextdelaydm1_errors.md](docs/contextdelaydm1_errors.md) |

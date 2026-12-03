@@ -351,3 +351,87 @@ and `readout` log what they print, to `<tag>_tuning_<time>_<pid>.log` and
 `<tag>_readout_<time>_<pid>.log`. `clean.py` does not touch this folder. The runs stored
 there, and what they show, are in
 [fixed_random_top1_twohop.md](fixed_random_top1_twohop.md).
+
+## Where the angle accuracy of `contextdelaydm` is lost
+
+```bash
+python scripts/analysis/contextdelaydm_errors.py dmpn_contextdelaydm1_20261201_224454_ebc133b7fe23
+python scripts/analysis/contextdelaydm_errors.py <run> --seed 1 --rules bptt --trials 5000
+python scripts/analysis/contextdelaydm_errors.py <run> --validation-set
+```
+
+This one trains nothing. It reads the networks a `contextdelaydm1` or `contextdelaydm2`
+run saved for one seed (`checkpoints/<run>/seed<N>/<rule>.pt`; `<run>` is a folder name
+under `checkpoints/` or a path) and runs them on new trials. The angle accuracy of the
+training log scores a response step as correct when the output direction rounds to the
+target's, so it does not tell an output on the wrong stimulus from one that favours the
+right stimulus without reaching its direction. The script separates the two.
+
+The trials are drawn from the task settings in the checkpoint, with every period's
+length drawn per trial as in the training and validation batches. `--trial-seed`
+(default 0) seeds them, whatever `--seed` is, so every run and seed is scored on the
+same trials.
+
+`--validation-set` uses the run's own validation set in place of new trials: the trials
+behind the validation accuracy of its training log. A training seed draws that set
+first, from a trial generator whose seed the checkpoint stores, so the script draws the
+same trials again. Its angle accuracy is then the last validation record of the
+training log. `--trials` and `--trial-seed` are not used. A run trained with
+`--input-normalize` is refused, because its generator drew the sample for the input
+statistics first.
+
+Each trial is reduced to the mean of its two direction outputs over the steps
+`compute_acc` scores (the response without its first 100 ms and without the first
+quarter of the rest). That mean output is described three ways:
+
+| Measure | Meaning |
+|---|---|
+| angle from the target | Degrees between the output and the target's direction. The output rounds to the target below half the spacing of the directions (22.5° for 8). |
+| lean toward a stimulus | Where the output falls on the line from the other stimulus's direction (0) to this stimulus's (1). Above 0.5 the output is nearer this stimulus than the other. |
+| weights | The output written as `weight1 * direction1 + weight2 * direction2`, for the trials whose two stimuli are not opposite. The lean toward stimulus 1 is `0.5 + (weight1 - weight2) / 2`. |
+
+Per rule the log gives three scores: the angle accuracy per scored step, the share of
+trials whose mean output rounds to the target, and the share whose mean output is nearer
+the target than the other stimulus. The angle accuracy is taken from `compute_acc` and
+recomputed by the script, and both numbers are printed with their difference. On new
+trials the log adds how far the angle accuracy varies over random sets of these trials
+as large as the run's validation set (standard deviation, and the 5th and 95th
+percentile of 2000 sets). The trials then fall in three groups: the output rounds to
+the target, it is nearer the target without rounding to it, or it is nearer the other
+stimulus. Only the last is a wrong comparison.
+
+The scores are given over all trials and for the groups of each split below, with each
+group's share of all the wrong scored steps:
+
+- the strength difference in the attended modality, with d-prime of the lean and the
+  median and 95th percentile of the angle from the target;
+- the mean attended strength (fifths of the trials) at each difference, with the two
+  weights;
+- the angle between the two stimuli;
+- the strength difference in the unattended modality, counted toward the target;
+- which stimulus is the target;
+- the steps since fixation went off, over every response step.
+
+A least-squares fit of the lean toward the target, with one intercept per strength
+difference, gives how far the lean moves with each other variable of a trial: the order
+of the stimuli, their durations, the delay, the unattended difference and the mean
+strengths.
+
+`--seed` is the training seed of the networks (default 0). `--rules` defaults to those
+of `bptt`, `local_diag_rflo` and `local_direct` the run saved. `--trials` defaults to
+20000, which takes half a minute to a minute on a CPU node for three networks with two
+MP layers of 256. `--chunk` sets the trials per forward pass and `--device` the device.
+
+Outputs go to `scripts/analysis/contextdelaydm_errors/` (`--output-dir` overrides it):
+`<run>_seed<N>.log`, `.npz` (the trial table and each rule's per-trial results) and
+`.png`. A second call for the same run and seed replaces them. `--validation-set`
+writes `<run>_seed<N>_validation.log` and `.npz` beside them and no figure: that set is
+read for its angle accuracy, and it has too few trials for the panels.
+
+The figure has seven panels: the angle accuracy and the share of trials nearer the
+target by strength difference, the angle of the output from the target, the angle
+accuracy and the two weights by mean strength at the smallest difference, the fit, and
+the angle accuracy through the response (a bin of fewer than 100 steps is in the log
+and not in the figure). `clean.py` does not touch this folder. What the script found
+on the finished `contextdelaydm1` runs is in
+[contextdelaydm1_errors.md](contextdelaydm1_errors.md).
