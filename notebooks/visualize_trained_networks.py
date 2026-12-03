@@ -141,6 +141,26 @@ def load_context(args):
     return context
 
 
+def routed_input(layer):
+    """The input each unit of an MP layer reads under fixed_random_top1, else None."""
+    index = getattr(layer, "routing_index", None)
+    return None if index is None else index.detach().cpu().numpy()
+
+
+def used_weights(layer):
+    """An MP layer's static W as the weight figures compare it, and a note on its axes.
+
+    Under fixed_random_top1 each unit reads one input, so one entry per row of W
+    enters the forward pass: those are returned as a (post, 1) column. Under other
+    routings the whole (post, pre) matrix.
+    """
+    W = layer.W.detach().cpu().numpy()
+    pre = routed_input(layer)
+    if pre is None:
+        return W, "post×pre"
+    return W[np.arange(len(pre)), pre][:, None], "post × its one input"
+
+
 def plot_weights(context):
     """Save parameter comparisons using the networks already loaded in context."""
     nets, RULES, SEED = context.nets, context.rules, context.seed
@@ -148,20 +168,30 @@ def plot_weights(context):
     save_fig = context.save_fig
 
     # Extract the input embedding, every MP layer's static W, and the readout.
+    # Under fixed_random_top1 an MP layer contributes the one weight each unit
+    # reads (used_weights), so every figure and table below leaves out the entries
+    # of W that never enter the forward pass.
     # The data-dependent modulation M is plotted by plot_performance, for its
     # example trials.
     n_layers = len(any_net.mp_layers)
 
     cols = [("W_in", "input layer  (embed×input)")]
-    for k in range(n_layers):
-        cols.append((f"W_mp{k}", f"modulation layer {k}  W  (post×pre)"))
+    one_input = set()      # MP columns that hold one weight per unit
+    counts = []
+    for k, mp in enumerate(any_net.mp_layers):
+        used, axes_note = used_weights(mp)
+        cols.append((f"W_mp{k}", f"modulation layer {k}  W  ({axes_note})"))
+        if routed_input(mp) is not None:
+            one_input.add(f"W_mp{k}")
+        counts.append(f"MP L{k}: {used.size} of {mp.W.numel()} entries of W")
     cols.append(("W_out", "output layer  W_out  (output×hidden)"))
+    print("MP weights compared: " + "; ".join(counts))
 
     comp = {}   # comp[rule] = {'W_in', 'W_mp0', 'W_mp1', ..., 'W_out'}
     for rule, net in nets.items():
         d = {"W_in": net.W_initial_linear.weight.detach().cpu().numpy()}   # (n_embed, n_input)
         for k, mp in enumerate(net.mp_layers):
-            d[f"W_mp{k}"] = mp.W.detach().cpu().numpy()                    # (post, pre)
+            d[f"W_mp{k}"] = used_weights(mp)[0]                            # (post, pre) or (post, 1)
         d["W_out"] = net.W_output.detach().cpu().numpy()                   # (n_output, n_hidden)
         comp[rule] = d
         mp_mags = "  ".join(f"|W_mp{k}| {np.abs(d[f'W_mp{k}']).mean():.3e}" for k in range(n_layers))
@@ -185,6 +215,8 @@ def plot_weights(context):
                 ax.set_title(title, fontsize=10)
             if j == 0:
                 ax.set_ylabel(f"{RULE_LABEL.get(rule, rule)}\n(post unit)", fontsize=10)
+            if key in one_input:
+                ax.set_xticks([])
             fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
     fig.suptitle(f"Trained deep-MPN weights ({n_layers} MP layer"
                  f"{'s' if n_layers != 1 else ''}) — seed {SEED}", y=1.002, fontsize=13)
@@ -328,58 +360,6 @@ def plot_weights(context):
             save_fig(bias_fig, "bias_alignment_to_bptt")
 
 
-    # Learned-parameter cosine similarity: diagonal RFLO vs direct
-    #
-    # Compare flattened trained weights and available biases, one value per tensor.
-    # This comparison needs only the two local rules; BPTT is optional. Zero-norm
-    # tensors have undefined cosine similarity and are marked N/A.
-
-    pair = ("local_diag_rflo", "local_direct")
-    if not all(rule in comp for rule in pair):
-        print("diagonal RFLO and direct are not both loaded; skipping their parameter alignment.")
-    else:
-        pair_cos = {}
-        for group, components in (("Weights", comp), ("Biases", bias_comp)):
-            left, right = (components[rule] for rule in pair)
-            scores = {}
-            for key in left:
-                if key not in right or left[key].shape != right[key].shape:
-                    print(f"skipping diagonal RFLO vs direct {key}: missing or mismatched parameter.")
-                    continue
-                value = _cos(left[key], right[key])
-                scores[key] = value if np.isfinite(value) else None
-            if scores:
-                pair_cos[group] = scores
-
-        if pair_cos:
-            fig, axes = plt.subplots(1, len(pair_cos), squeeze=False,
-                                     figsize=(sum(max(4.5, 1.2 * len(s)) for s in pair_cos.values()), 4.2))
-            for ax, (group, scores) in zip(axes[0], pair_cos.items()):
-                xs = np.arange(len(scores))
-                values = [v if v is not None else np.nan for v in scores.values()]
-                ax.bar(xs, values, color=RULE_COLOR[pair[0]], width=0.65)
-                for x, (key, value) in enumerate(scores.items()):
-                    label = f"{value:.3f}" if value is not None else "N/A"
-                    y = value if value is not None else 0.0
-                    ax.annotate(label, (x, y), xytext=(0, 4 if y >= 0 else -4),
-                                textcoords="offset points", ha="center",
-                                va="bottom" if y >= 0 else "top", fontsize=9)
-                    print(f"diagonal RFLO vs direct {key:10} cosine={label}")
-                ax.axhline(0.0, color="0.7", lw=0.8)
-                ax.axhline(1.0, color="0.7", lw=0.8, ls=":")
-                ax.set_ylim(-1.15, 1.15)
-                ax.set_xticks(xs)
-                ax.set_xticklabels(list(scores), rotation=20, fontsize=9)
-                ax.set_title(group)
-                ax.set_ylabel("cosine similarity")
-                ax.grid(alpha=0.3, axis="y")
-            fig.suptitle(f"Learned parameters: diagonal RFLO vs direct — seed {SEED}")
-            fig.tight_layout()
-            save_fig(fig, "parameter_cosine_diag_rflo_vs_direct")
-        else:
-            print("no matching parameters for diagonal RFLO vs direct; skipping alignment.")
-
-
     # Weight distributions (overlaid histograms)
     #
     # For each weight matrix, overlay the flattened weight distributions of
@@ -426,9 +406,8 @@ def shown_synapses(layer, limit, rng):
     that can leave zero: those are returned. Otherwise every entry, or a random
     sample of `limit` of them (sorted) when the layer has more.
     """
-    index = getattr(layer, "routing_index", None)
-    if index is not None:
-        pre = index.detach().cpu().numpy()
+    pre = routed_input(layer)
+    if pre is not None:
         return np.arange(len(pre)), pre, "the one input each unit reads"
     n_post, n_pre = layer.M_init.shape
     flat = np.arange(n_post * n_pre)

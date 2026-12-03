@@ -22,7 +22,7 @@ import tasks
 import train_mpn
 
 sys.path.insert(0, str(_bootstrap.ROOT / 'notebooks'))
-from visualize_trained_networks import select_checkpoints, shown_synapses
+from visualize_trained_networks import select_checkpoints, shown_synapses, used_weights
 
 
 class TestAnalysisScripts(unittest.TestCase):
@@ -119,14 +119,29 @@ class TestAnalysisScripts(unittest.TestCase):
         self.assert_figures(['accuracy_angle_stimulus', 'example_trials',
                              'example_trials_modulation'])
 
-    def test_shown_synapses(self):
-        def layer(routing):
-            with patch.multiple(train_mpn, N_HIDDEN=[4, 4], NET_TYPE='dmpn', RULESET='delaygo',
-                                MP_RESIDUAL=False, INPUT_MODE='match', MP_INPUT_ROUTING=routing):
-                net_params = tasks.make_task('delaygo').init_params(*train_mpn.build_params())[2]
-            with contextlib.redirect_stdout(io.StringIO()):
-                return mpn.DeepMultiPlasticNet(net_params, verbose=False).mp_layers[0]
+    def first_mp_layer(self, routing):
+        with patch.multiple(train_mpn, N_HIDDEN=[4, 4], NET_TYPE='dmpn', RULESET='delaygo',
+                            MP_RESIDUAL=False, INPUT_MODE='match', MP_INPUT_ROUTING=routing):
+            net_params = tasks.make_task('delaygo').init_params(*train_mpn.build_params())[2]
+        with contextlib.redirect_stdout(io.StringIO()):
+            return mpn.DeepMultiPlasticNet(net_params, verbose=False).mp_layers[0]
 
+    def test_used_weights(self):
+        # One input per unit: that entry of each row of W, as a column.
+        routed = self.first_mp_layer('fixed_random_top1')
+        used, note = used_weights(routed)
+        W = routed.W.detach().numpy()
+        self.assertEqual(used.shape, (4, 1))
+        np.testing.assert_array_equal(used[:, 0], W[np.arange(4), routed.routing_index.numpy()])
+        self.assertEqual(note, 'post × its one input')
+        # Dense: the whole matrix.
+        dense = self.first_mp_layer('dense')
+        used, note = used_weights(dense)
+        np.testing.assert_array_equal(used, dense.W.detach().numpy())
+        self.assertEqual(note, 'post×pre')
+
+    def test_shown_synapses(self):
+        layer = self.first_mp_layer
         rng = np.random.default_rng(0)
         # One input per unit: exactly those entries, whatever the limit.
         routed = layer('fixed_random_top1')
@@ -147,12 +162,22 @@ class TestAnalysisScripts(unittest.TestCase):
 
     def test_networks_save_heatmaps_alignments_and_distributions(self):
         self.make_checkpoints()
-        self.run_script('visualize_trained_networks.py', '--ckpt-dir', self.root,
-                        '--ckpt-stem', self.stem, '--seed', 37, '--analysis', 'weights')
+        result = self.run_script('visualize_trained_networks.py', '--ckpt-dir', self.root,
+                                 '--ckpt-stem', self.stem, '--seed', 37, '--analysis', 'weights')
+        self.assertIn('MP weights compared: MP L0: 16 of 16 entries of W; '
+                      'MP L1: 16 of 16 entries of W', result.stdout)
         self.assert_figures(['weight_heatmaps', 'weight_alignment_to_bptt',
-                             'bias_alignment_to_bptt', 'parameter_cosine_diag_rflo_vs_direct',
-                             'weight_distributions'])
+                             'bias_alignment_to_bptt', 'weight_distributions'])
         self.assertEqual(list(self.output.glob('*.json')), [])
+
+    def test_weight_figures_use_one_weight_per_unit_under_fixed_random_top1(self):
+        self.make_checkpoints(routing='fixed_random_top1')
+        result = self.run_script('visualize_trained_networks.py', '--ckpt-dir', self.root,
+                                 '--ckpt-stem', self.stem, '--seed', 37, '--analysis', 'weights')
+        self.assertIn('MP weights compared: MP L0: 4 of 16 entries of W; '
+                      'MP L1: 4 of 16 entries of W', result.stdout)
+        self.assert_figures(['weight_heatmaps', 'weight_alignment_to_bptt',
+                             'bias_alignment_to_bptt', 'weight_distributions'])
 
     def test_combined_analysis_automatically_selects_run_and_seed(self):
         self.make_checkpoints()
@@ -164,8 +189,8 @@ class TestAnalysisScripts(unittest.TestCase):
         for rule in self.rules:
             self.assertEqual(result.stdout.count(f'<- {self.stem}{rule}_seed37.pt'), 1)
         self.assert_figures(['weight_heatmaps', 'weight_alignment_to_bptt',
-                             'bias_alignment_to_bptt', 'parameter_cosine_diag_rflo_vs_direct',
-                             'weight_distributions', 'accuracy_angle_stimulus',
+                             'bias_alignment_to_bptt', 'weight_distributions',
+                             'accuracy_angle_stimulus',
                              'example_trials', 'example_trials_modulation'])
         self.assertEqual(list(self.output.glob('*.json')), [])
 
@@ -203,8 +228,7 @@ class TestAnalysisScripts(unittest.TestCase):
         self.assertIn(f'Selected checkpoint group: {run_dir.name}_seed37', result.stdout)
         self.output = self.output / run_dir.name / 'seed37'
         self.assert_figures(['weight_heatmaps', 'weight_alignment_to_bptt',
-                             'bias_alignment_to_bptt', 'parameter_cosine_diag_rflo_vs_direct',
-                             'weight_distributions'])
+                             'bias_alignment_to_bptt', 'weight_distributions'])
         self.assertTrue((self.output / 'weight_heatmaps.png').is_file())
 
     def test_nested_and_legacy_groups_never_mix(self):

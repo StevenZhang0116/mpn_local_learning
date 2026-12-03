@@ -53,13 +53,18 @@ Default output folders depend on the script, even when `--analysis` changes.
 They are project-root-relative, independent of the working directory:
 
 - `notebooks/visualize_trained_networks/`: weight heatmaps, weight/bias
-  alignment to BPTT, diagonal-RFLO/direct parameter cosine similarity, weight
-  distributions, accuracy, example trials, and the modulation in those trials.
+  alignment to BPTT, weight distributions, accuracy, example trials, and the
+  modulation in those trials.
   Use `--analysis weights` or `--analysis performance` for only that subset;
-  the default `--analysis all` produces both. Alignment plots are skipped when
-  their comparison rules are absent. New-layout checkpoints produce short PNG
+  the default `--analysis all` produces both. The alignment plots need BPTT and
+  at least one other rule and are skipped otherwise. New-layout checkpoints produce short PNG
   filenames under `<output-dir>/<run-id>/seed<N>/` (e.g. `weight_heatmaps.png`).
   Legacy checkpoints keep their existing figure naming.
+  Under `fixed_random_top1` each unit of an MP layer reads one input, so the
+  weight figures and their console tables use that one weight per unit in place of
+  the whole `W`, whose other entries never enter the forward pass. In
+  `weight_heatmaps` such a layer is a single column with one row per unit. The
+  console line `MP weights compared` gives the number of entries used per layer.
   `--analysis performance` saves three figures: `accuracy_angle_stimulus`,
   `example_trials` and `example_trials_modulation`.
   `example_trials` shows the first ten trials, one per column: the input channels
