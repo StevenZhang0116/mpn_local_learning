@@ -42,10 +42,10 @@ All scripts expose `--help` and `--output-dir`. Performance figures require
 ring-task settings stored in `task_params`; older checkpoints without them can
 still use `--analysis weights`. `--trials` defaults to 2,000 per task rule per
 timing mode; forward passes use minibatches of at most 32 trials.
-Example-trial plots, modulation trajectories, and all three active-fraction
-plots use `mode_input="random_batch"`, with independently randomized task-period
-timing across trials. The accuracy/MSE figure compares this batch against an
-additional `random` batch, whose trials share period timing within each task.
+The two example-trial figures use `mode_input="random_batch"`, with independently
+randomized task-period timing across trials. The accuracy/MSE figure compares this
+batch against an additional `random` batch, whose trials share period timing within
+each task.
 Both modes use the same saved seed and trial count; each learning rule is
 evaluated on the same batch within a mode.
 
@@ -54,25 +54,29 @@ They are project-root-relative, independent of the working directory:
 
 - `notebooks/visualize_trained_networks/`: weight heatmaps, weight/bias
   alignment to BPTT, diagonal-RFLO/direct parameter cosine similarity, weight
-  distributions, accuracy, example trials, and modulation trajectories.
+  distributions, accuracy, example trials, and the modulation in those trials.
   Use `--analysis weights` or `--analysis performance` for only that subset;
   the default `--analysis all` produces both. Alignment plots are skipped when
   their comparison rules are absent. New-layout checkpoints produce short PNG
   filenames under `<output-dir>/<run-id>/seed<N>/` (e.g. `weight_heatmaps.png`).
   Legacy checkpoints keep their existing figure naming.
-  Modulation histories are stored only for the
-  representative trials actually plotted, showing the first, middle, and last MP
-  layers (all layers for depths up to three; the later middle layer for even depths).
-  The `modulation_active_fraction_threshold0.3`,
-  `modulation_active_fraction_threshold0.6`, and
-  `modulation_active_fraction_threshold0.9` figures plot the percentage of all
-  synapses with `abs(M)` strictly above the named threshold at each time step.
-  These figures show every MP layer using the same representative trials as
-  the modulation trajectories. Each panel overlays learning rules on a shared
-  0–100% scale. Fractions are computed during rollout without storing full
-  modulation histories for the additional layers.
-  The console reports the time-averaged, peak, and final percentages for each
-  rule/layer/trial, using M after each update and all time steps.
+  `--analysis performance` saves three figures: `accuracy_angle_stimulus`,
+  `example_trials` and `example_trials_modulation`.
+  `example_trials` shows the first ten trials, one per column: the input channels
+  on top, then one row per rule with the target (faded) and the network output.
+  `example_trials_modulation` has the same trials, columns and time axis, and
+  repeats the input row. Below it, one row per rule and MP layer shows the
+  modulation `M` after each step's update as an image: time across, one synapse
+  per image row, red positive and blue negative on the scale of the `M` bounds, so
+  a synapse held at a bound shows at full colour (a network without bounds is drawn
+  on the scale of the largest `abs(M)` shown). Within a rule and layer the
+  synapses are sorted by their mean `M` over the ten trials, largest on top, and
+  keep that order in every column. Under `fixed_random_top1` the synapses drawn
+  are the one input each unit reads, the only entries of `M` that can leave zero;
+  under other routings they are every synapse of the layer, or a random sample of
+  256 when the layer has more. For a network with bounds the console reports, per
+  rule and layer, the share of the drawn synapse-steps with `abs(M)` within 1% of the
+  bound.
   The `accuracy_angle_stimulus` figure has two rows: `random` on top and
   `random_batch` below. Each row includes angle accuracy, stimulus accuracy,
   and masked MSE loss on that mode's trials. Matching metrics share y-axis

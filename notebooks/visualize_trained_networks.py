@@ -148,7 +148,8 @@ def plot_weights(context):
     save_fig = context.save_fig
 
     # Extract the input embedding, every MP layer's static W, and the readout.
-    # The data-dependent modulation M is plotted by plot_performance.
+    # The data-dependent modulation M is plotted by plot_performance, for its
+    # example trials.
     n_layers = len(any_net.mp_layers)
 
     cols = [("W_in", "input layer  (embed×input)")]
@@ -418,11 +419,32 @@ def plot_weights(context):
                   f'{w.mean():>9.3e} {w.std():>9.3e} {np.abs(w).max():>9.3e}')
 
 
+def shown_synapses(layer, limit, rng):
+    """(post, pre) index arrays of the entries of a layer's M to draw, and a note.
+
+    Under fixed_random_top1 each unit reads one input, so M has one entry per unit
+    that can leave zero: those are returned. Otherwise every entry, or a random
+    sample of `limit` of them (sorted) when the layer has more.
+    """
+    index = getattr(layer, "routing_index", None)
+    if index is not None:
+        pre = index.detach().cpu().numpy()
+        return np.arange(len(pre)), pre, "the one input each unit reads"
+    n_post, n_pre = layer.M_init.shape
+    flat = np.arange(n_post * n_pre)
+    note = "every synapse"
+    if len(flat) > limit:
+        flat = np.sort(rng.choice(len(flat), limit, replace=False))
+        note = f"a random sample of {n_post * n_pre} synapses"
+    return flat // n_pre, flat % n_pre, note
+
+
 def plot_performance(context):
     """Compare random/random_batch accuracy and MSE using saved task settings.
 
     Each timing mode generates context.trials trials per task, shared across
-    learning rules. Example and modulation figures use only random_batch data.
+    learning rules. The two example-trial figures (outputs, modulation) use only
+    random_batch data.
     """
     nets, RULES, SEED = context.nets, context.rules, context.seed
     any_net = next(iter(nets.values()))
@@ -444,7 +466,7 @@ def plot_performance(context):
         dtype = next(any_net.parameters()).dtype
         return tuple(d.to(dtype) for d in data)
 
-    # These trials and predictions also drive the example and modulation plots.
+    # These trials and predictions also drive the example-trial plots.
     inputs, labels, mask = generate_batch("random_batch")
     inputs_np = inputs.cpu().numpy()
     labels_np = labels.cpu().numpy()          # target output (B, T, n_output)
@@ -505,7 +527,7 @@ def plot_performance(context):
                         accs[mode][rule] = float("nan")
                         print(f"  {rule} [{mode}]: accuracy failed ({e})")
             finally:
-                net.to(orig_dev)  # Restore the device for the modulation rollout.
+                net.to(orig_dev)
                 if ACC_DEVICE.type == "cuda":
                     torch.cuda.empty_cache()
 
@@ -588,9 +610,8 @@ def plot_performance(context):
     in_cmap = plt.cm.viridis(np.linspace(0, 1, n_in))
     out_cmap = plt.cm.tab10(np.arange(n_out))
 
-    for c in range(N_SHOW):
-        # Top: input channels for trial c.
-        ax = axes[0][c]
+    def plot_inputs(ax, c):
+        """Top row of both example-trial figures: the input channels of trial c."""
         for ch in range(n_in):
             ax.plot(inputs_np[c, :, ch], color=in_cmap[ch], lw=1.2,
                     label=f"in{ch}" if c == 0 else None)
@@ -598,6 +619,9 @@ def plot_performance(context):
         if c == 0:
             ax.set_ylabel("input", fontsize=10)
             ax.legend(fontsize=6, ncol=2, frameon=False, loc="upper right")
+
+    for c in range(N_SHOW):
+        plot_inputs(axes[0][c], c)
 
         # One row per rule: target (faded) vs network output (solid).
         for r, rule in enumerate(RULES):
@@ -617,159 +641,74 @@ def plot_performance(context):
     save_fig(fig, "example_trials")
 
 
-    # Modulation trajectories: one representative trial per occupied target-angle
-    # bin, shared across rules. These can differ from the first N_SHOW trials above.
-    # Record active fractions for every layer; keep full M histories only for
-    # the first, middle, and last layers to bound memory use.
-    # For trajectories, use the later middle layer at even depths, or all layers
-    # for depths <= 3. Active-fraction plots always show every layer.
-    # Layer labels retain their original indices.
-    n_layers = len(nets[RULES[0]].mp_layers)
-    shown_layers = (list(range(n_layers)) if n_layers <= 3
-                    else [0, n_layers // 2, n_layers - 1])
-    if len(shown_layers) < n_layers:
-        print(f"{n_layers} MP layers present; full M trajectories use the first, middle, "
-              f"and last (indices {shown_layers}); active fractions use every layer.")
-
-
-    ACTIVE_THRESHOLDS = (0.3, 0.6, 0.9)
+    # Modulation in the example trials — same trials, columns and time axis as the
+    # figure above. Top row: input channels. Then one row per rule and MP layer: M
+    # after each step's update, time across and one synapse per image row. Within a
+    # row of panels the synapses keep one order (by their mean M over the shown
+    # trials, largest on top), so the columns can be compared. The colour scale is
+    # the M bounds, so a synapse held at a bound shows at full colour.
+    MAX_SYNAPSE = 256                       # image rows per panel
+    n_layers = len(any_net.mp_layers)
+    rng = np.random.default_rng(SEED)
+    synapses, notes = [], []
+    for layer in any_net.mp_layers:
+        post, pre, note = shown_synapses(layer, MAX_SYNAPSE, rng)
+        synapses.append((torch.as_tensor(post), torch.as_tensor(pre)))
+        notes.append(f"{len(post)} synapses ({note})")
+    print("modulation figure: " + "; ".join(f"MP L{k}: {note}" for k, note in enumerate(notes)))
 
     @torch.no_grad()
-    def rollout_M(net, inputs, keep):
-        """Return selected M histories and active percentages for every layer.
-
-        Returns (histories, active): histories contains one float32 array of
-        shape (B, T, post, pre) per layer in keep; active maps each threshold
-        to percentages of shape (n_layers, B, T). Both use M after each update.
-        """
-        B, T, _ = inputs.shape
+    def modulation_history(net, batch_inputs):
+        """M of the shown synapses after each step: one (B, T, n) array per MP layer."""
+        B, T, _ = batch_inputs.shape
         net.reset_state(B=B)
-        inputs = net._standardize_input(inputs)
-        buf = [np.zeros((B, T) + tuple(net.mp_layers[k].M.shape[1:]), dtype=np.float32)
-               for k in keep]
-        active = {threshold: np.zeros((len(net.mp_layers), B, T), dtype=np.float32)
-                  for threshold in ACTIVE_THRESHOLDS}
+        stream = net._standardize_input(batch_inputs)
+        history = [np.zeros((B, T, len(post)), dtype=np.float32) for post, _ in synapses]
         for t in range(T):
-            net.network_step(inputs[:, t, :], seq_idx=t)
-            for k, layer in enumerate(net.mp_layers):
-                magnitude = layer.M.abs()
-                for threshold in ACTIVE_THRESHOLDS:
-                    active[threshold][k, :, t] = (
-                        100.0 * (magnitude > threshold).float().mean(dim=(1, 2))
-                    ).cpu().numpy()
-            for j, k in enumerate(keep):
-                buf[j][:, t] = net.mp_layers[k].M.cpu().numpy()   # M_t for TRUE layer k
-        return buf, active
+            net.network_step(stream[:, t, :], seq_idx=t)
+            for k, (post, pre) in enumerate(synapses):
+                history[k][:, t] = net.mp_layers[k].M[:, post, pre].cpu().numpy()
+        return history
 
+    histories = {rule: modulation_history(net, inputs[:N_SHOW]) for rule, net in nets.items()}
+    # One colour scale for the figure: the widest M bound, or without bounds the
+    # largest |M| drawn.
+    bounded = all(getattr(layer, "modulation_bounds", False) for layer in any_net.mp_layers)
+    if bounded:
+        limit = max(abs(float(b)) for layer in any_net.mp_layers for b in layer.M_bound_vals)
+    else:
+        limit = max(float(np.abs(h).max()) for hs in histories.values() for h in hs) or 1.0
 
-    # Bin trials by the target angle atan2(sin, cos), using positive cost-mask
-    # timesteps, then select one trial per occupied preferred-direction bin.
-    # In the trajectory figure, rows are rule/layer pairs; faint lines show
-    # sampled synapses and black lines show the mean over all synapses.
-    MAX_SYNAPSE = 400                 # cap lines drawn per panel (subsample if larger)
-
-    # --- Preferred ring directions (the discrete stimuli) ---
-    prefs = np.asarray(any_net.prefs.detach().cpu().numpy() if hasattr(any_net, "prefs")
-                       else task_params["hp"]["pref"])
-
-    # Per-trial target direction (ch1=sin, ch2=cos).
-    def _stim_bin(b):
-        m = mask_np[b, :, 0] > 0  # Includes scored pre-response timesteps too.
-        if m.sum() == 0:
-            return -1
-        sin = labels_np[b, m, 1].mean(); cos = labels_np[b, m, 2].mean()
-        ang = np.mod(np.arctan2(sin, cos), 2 * np.pi)
-        d = np.abs((prefs - ang + np.pi) % (2 * np.pi) - np.pi)   # periodic distance
-        return int(np.argmin(d))
-
-    mask_np = mask.cpu().numpy()
-    stim_bins = np.array([_stim_bin(b) for b in range(inputs_np.shape[0])])
-    _rng = np.random.default_rng(SEED)
-    occupied = sorted(int(u) for u in np.unique(stim_bins) if u >= 0)
-    # one random trial index per occupied stimulus bin
-    picks = [(u, int(_rng.choice(np.where(stim_bins == u)[0]))) for u in occupied]
-    print(f"{len(prefs)} ring stimuli; {len(picks)} occupied → one trial each: "
-          + ", ".join(f"stim{u}(θ={prefs[u]:.2f})→trial{b}" for u, b in picks))
-
-    if not picks:
-        raise ValueError("No scored ring-stimulus trials are available for the modulation figure.")
-    selected_inputs = inputs[[trial for _, trial in picks]]
-    rollouts = {rule: rollout_M(net, selected_inputs, shown_layers) for rule, net in nets.items()}
-    M_by_rule = {rule: result[0] for rule, result in rollouts.items()}
-    active_by_rule = {rule: result[1] for rule, result in rollouts.items()}
-    for rule in RULES:
-        shapes = [matrix.shape for matrix in M_by_rule[rule]]
-        print(f"{RULE_LABEL.get(rule, rule):16} M per shown layer: "
-              + ", ".join(f"L{layer}:{shape}" for layer, shape in zip(shown_layers, shapes)))
-
-    ncols = len(picks)
-    # Rows iterate over the selected layers only (shown_layers, at most three).
-    # `j` indexes M_by_rule[rule][j]; `k` is the corresponding TRUE MP-layer index.
-    rows = [(rule, j, k) for rule in RULES for j, k in enumerate(shown_layers)]
-    nrows = len(rows)
-    fig, axes = plt.subplots(nrows, ncols, figsize=(3.0 * ncols, 1.9 * nrows),
-                             squeeze=False, sharex=True)
-    rng = np.random.default_rng(SEED)
-    for r, (rule, j, k) in enumerate(rows):
-        M_seq = M_by_rule[rule][j]                       # (B, T, post, pre); j → buffered slot
-        B, T, post, pre = M_seq.shape
-        n_syn = post * pre
-        flat = M_seq.reshape(B, T, n_syn)                # flatten synapses
-        sel = (rng.choice(n_syn, MAX_SYNAPSE, replace=False) if n_syn > MAX_SYNAPSE
-               else np.arange(n_syn))
-        c = RULE_COLOR.get(rule, "#888")
-        for col, (u, _) in enumerate(picks):
-            ax = axes[r][col]
-            traj = flat[col]
-            ax.plot(traj[:, sel], color=c, lw=0.4, alpha=0.15)
-            ax.plot(traj.mean(axis=1), color="k", lw=1.4)   # across-synapse mean
-            ax.axhline(0.0, color="0.7", lw=0.6, ls=":")
-            if r == 0:
-                ax.set_title(f"stim {u}\nθ={prefs[u]:.2f}", fontsize=9)
-            if col == 0:
-                ax.set_ylabel(f"{RULE_LABEL.get(rule, rule)}\nMP L{k}  (M, {n_syn} syn)",
-                              fontsize=8)   # k = true layer index
+    rows = [(rule, k) for rule in RULES for k in range(n_layers)]
+    fig, axes = plt.subplots(1 + len(rows), N_SHOW,
+                             figsize=(3.2 * N_SHOW, 2.3 + 1.7 * len(rows)),
+                             squeeze=False, sharex=True, constrained_layout=True,
+                             gridspec_kw={"height_ratios": [1.35] + [1.0] * len(rows)})
+    for c in range(N_SHOW):
+        plot_inputs(axes[0][c], c)
+    for r, (rule, k) in enumerate(rows):
+        history = histories[rule][k]                          # (N_SHOW, T, n)
+        order = np.argsort(-history.mean(axis=(0, 1)), kind="stable")
+        if bounded:
+            at_bound = 100.0 * float((np.abs(history) >= 0.99 * limit).mean())
+            print(f"  {RULE_LABEL.get(rule, rule):16} MP L{k}: |M| >= {0.99 * limit:g} in "
+                  f"{at_bound:5.1f}% of the shown synapse-steps")
+        for c in range(N_SHOW):
+            ax = axes[1 + r][c]
+            image = ax.imshow(history[c][:, order].T, aspect="auto", cmap="RdBu_r",
+                              vmin=-limit, vmax=limit)
+            ax.set_yticks([])
+            if c == 0:
+                ax.set_ylabel(f"{RULE_LABEL.get(rule, rule)}\nMP L{k}  ({history.shape[-1]} syn)",
+                              fontsize=9)
     axes[-1][0].set_xlabel("time step", fontsize=10)
-    fig.suptitle(f"{RULESET}: per-synapse modulation M over time — one trial per stimulus "
-                 f"(seed {SEED}; faint = sampled synapses, black = across-synapse mean)",
-                 y=1.005, fontsize=12)
-    fig.tight_layout()
-    save_fig(fig, "modulation_per_synapse")
-
-    # Count all synapses, including negative modulation with large magnitude.
-    # Use every layer and the same representative trials as the M trajectories.
-    for threshold in ACTIVE_THRESHOLDS:
-        fig, axes = plt.subplots(n_layers, ncols,
-                                 figsize=(3.0 * ncols, 2.5 * n_layers),
-                                 squeeze=False, sharex=True, sharey=True)
-        print(f"\nActive synapses (|M| > {threshold:g}); representative trials only:")
-        print("  rule             layer stimulus trial   time mean (%)   peak (%)   final (%)")
-        for k in range(n_layers):
-            for rule in RULES:
-                # (trial, time): fraction over every post/pre pair, without subsampling.
-                active_percent = active_by_rule[rule][threshold][k]
-                for col, (u, trial) in enumerate(picks):
-                    curve = active_percent[col]
-                    axes[k][col].plot(curve, color=RULE_COLOR.get(rule, "#888"),
-                                      label=RULE_LABEL.get(rule, rule), lw=1.5)
-                    print(f"  {RULE_LABEL.get(rule, rule):16} {k:5d} {u:8d} {trial:5d} "
-                          f"{curve.mean():15.2f} {curve.max():10.2f} {curve[-1]:11.2f}")
-            for col, (u, _) in enumerate(picks):
-                ax = axes[k][col]
-                ax.set_ylim(0, 100)
-                ax.grid(alpha=0.3)
-                if k == 0:
-                    ax.set_title(f"stim {u}\nθ={prefs[u]:.2f}", fontsize=9)
-                if col == 0:
-                    ax.set_ylabel(f"MP L{k}\nactive synapses (%)", fontsize=9)
-                if k == n_layers - 1:
-                    ax.set_xlabel("time step", fontsize=10)
-        axes[0][0].legend(frameon=False, fontsize=8)
-        fig.suptitle(f"{RULESET}: active synapses (|M| > {threshold:g}) — "
-                     f"one trial per stimulus (seed {SEED})",
-                     y=1.005, fontsize=12)
-        fig.tight_layout()
-        save_fig(fig, f"modulation_active_fraction_threshold{threshold:g}")
+    # One colour bar beside every row, the input row included, so the columns of
+    # this figure stay as wide as each other.
+    fig.colorbar(image, ax=axes.ravel().tolist(), fraction=0.012, pad=0.006, label="M")
+    fig.suptitle(f"{RULESET}: modulation M in the example trials — seed {SEED} "
+                 "(one synapse per image row, sorted by mean M within each rule and layer)",
+                 fontsize=12)
+    save_fig(fig, "example_trials_modulation")
 
 
 def main():

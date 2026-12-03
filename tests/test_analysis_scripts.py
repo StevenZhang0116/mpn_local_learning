@@ -22,7 +22,7 @@ import tasks
 import train_mpn
 
 sys.path.insert(0, str(_bootstrap.ROOT / 'notebooks'))
-from visualize_trained_networks import select_checkpoints
+from visualize_trained_networks import select_checkpoints, shown_synapses
 
 
 class TestAnalysisScripts(unittest.TestCase):
@@ -75,9 +75,9 @@ class TestAnalysisScripts(unittest.TestCase):
                 pixels = np.asarray(image.convert('RGB'))
                 self.assertGreater(pixels.std(), 1.0)
 
-    def make_checkpoints(self):
+    def make_checkpoints(self, routing='dense'):
         with patch.multiple(train_mpn, N_HIDDEN=[4, 4], NET_TYPE='dmpn', RULESET='delaygo',
-                            MP_RESIDUAL=False, INPUT_MODE='match'):
+                            MP_RESIDUAL=False, INPUT_MODE='match', MP_INPUT_ROUTING=routing):
             task_params, train_params, net_params = train_mpn.build_params()
         task_params, train_params, net_params = tasks.make_task('delaygo').init_params(
             task_params, train_params, net_params)
@@ -102,13 +102,48 @@ class TestAnalysisScripts(unittest.TestCase):
         self.assertEqual(result.stdout.count('Held-out masked MSE loss on 8 trials'), 2)
         for timing_mode in ('random', 'random_batch'):
             self.assertIn(f'mode_input={timing_mode}, task=delaygo, seed=37', result.stdout)
-        for threshold in (0.3, 0.6, 0.9):
-            self.assertIn(f'Active synapses (|M| > {threshold}); representative trials only:', result.stdout)
-        self.assert_figures(['accuracy_angle_stimulus', 'example_trials', 'modulation_per_synapse',
-                             'modulation_active_fraction_threshold0.3',
-                             'modulation_active_fraction_threshold0.6',
-                             'modulation_active_fraction_threshold0.9'])
+        self.assertIn('modulation figure: MP L0: 16 synapses (every synapse); '
+                      'MP L1: 16 synapses (every synapse)', result.stdout)
+        self.assert_figures(['accuracy_angle_stimulus', 'example_trials',
+                             'example_trials_modulation'])
         self.assertEqual(list(self.output.glob('*.json')), [])
+
+    def test_modulation_figure_draws_one_synapse_per_unit_under_fixed_random_top1(self):
+        self.make_checkpoints(routing='fixed_random_top1')
+        result = self.run_script('visualize_trained_networks.py', '--analysis', 'performance',
+                                 '--ckpt-dir', self.root,
+                                 '--ckpt-stem', self.stem, '--seed', 37, '--trials', 8)
+        self.assertIn('modulation figure: MP L0: 4 synapses (the one input each unit reads); '
+                      'MP L1: 4 synapses (the one input each unit reads)', result.stdout)
+        self.assertEqual(result.stdout.count('of the shown synapse-steps'), 2 * len(self.rules))
+        self.assert_figures(['accuracy_angle_stimulus', 'example_trials',
+                             'example_trials_modulation'])
+
+    def test_shown_synapses(self):
+        def layer(routing):
+            with patch.multiple(train_mpn, N_HIDDEN=[4, 4], NET_TYPE='dmpn', RULESET='delaygo',
+                                MP_RESIDUAL=False, INPUT_MODE='match', MP_INPUT_ROUTING=routing):
+                net_params = tasks.make_task('delaygo').init_params(*train_mpn.build_params())[2]
+            with contextlib.redirect_stdout(io.StringIO()):
+                return mpn.DeepMultiPlasticNet(net_params, verbose=False).mp_layers[0]
+
+        rng = np.random.default_rng(0)
+        # One input per unit: exactly those entries, whatever the limit.
+        routed = layer('fixed_random_top1')
+        post, pre, note = shown_synapses(routed, 2, rng)
+        np.testing.assert_array_equal(post, np.arange(4))
+        np.testing.assert_array_equal(pre, routed.routing_index.numpy())
+        self.assertIn('one input each unit reads', note)
+        # Dense: every entry in row order, or a sample without repeats.
+        dense = layer('dense')
+        post, pre, note = shown_synapses(dense, 16, rng)
+        np.testing.assert_array_equal(post * 4 + pre, np.arange(16))
+        self.assertEqual(note, 'every synapse')
+        post, pre, note = shown_synapses(dense, 5, rng)
+        flat = post * 4 + pre
+        self.assertEqual(len(flat), 5)
+        self.assertTrue((np.diff(flat) > 0).all() and flat.min() >= 0 and flat.max() < 16)
+        self.assertEqual(note, 'a random sample of 16 synapses')
 
     def test_networks_save_heatmaps_alignments_and_distributions(self):
         self.make_checkpoints()
@@ -131,10 +166,7 @@ class TestAnalysisScripts(unittest.TestCase):
         self.assert_figures(['weight_heatmaps', 'weight_alignment_to_bptt',
                              'bias_alignment_to_bptt', 'parameter_cosine_diag_rflo_vs_direct',
                              'weight_distributions', 'accuracy_angle_stimulus',
-                             'example_trials', 'modulation_per_synapse',
-                             'modulation_active_fraction_threshold0.3',
-                             'modulation_active_fraction_threshold0.6',
-                             'modulation_active_fraction_threshold0.9'])
+                             'example_trials', 'example_trials_modulation'])
         self.assertEqual(list(self.output.glob('*.json')), [])
 
     def test_selection_uses_complete_groups_and_respects_overrides(self):
