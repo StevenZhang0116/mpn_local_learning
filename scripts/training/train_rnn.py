@@ -56,7 +56,7 @@ N_DATASETS = 5000             # one_task.py: n_datasets = 3000 (heavy on CPU)
 BATCH = 128                   # one_task.py: n_batches = batch_size = 128
 LR = 1e-3                     # one_task.py: lr = 1e-3
 GRAD_CLIP = 10                # one_task.py: gradient_clip = 10
-LOG_EVERY = 100               # record/print accuracy every this many steps
+LOG_EVERY = 100               # score the held-out set and print a record every this many steps
 FIG_DIR = str(_bootstrap.ROOT / "figure")        # saved figures and their plot data (.npz)
 CKPT_DIR = str(_bootstrap.ROOT / "checkpoints")  # saved trained networks
 SAVE_NETS = False             # RNN comparison: figures only, no checkpoints by default

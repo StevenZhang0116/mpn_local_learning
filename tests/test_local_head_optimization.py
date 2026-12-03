@@ -14,7 +14,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 import torch
@@ -286,6 +286,64 @@ def toy_runner_cfg(params, batch):
         accuracy=lambda net, out, labels, m, inputs, isvalid=False:
             float(-((out - labels) * m).pow(2).mean()))
     return cfg
+
+
+class TestValidationAtRecordSteps(unittest.TestCase):
+    """The held-out set is scored at the record steps only, under either schedule, and
+    the plateau scheduler sees the validation loss once per record."""
+
+    def run_loop(self, schedule, record_steps, steps=7, never_better=False):
+        x, y, mask, _ = data(B=2, T=3)
+        cfg = toy_runner_cfg(make_cfg(widths=(3, 3), rule='bptt'), (x, y, mask))
+        cfg.rules_to_run = ['local_diag_rflo', 'bptt']
+        cfg.lr, cfg.lr_schedule, cfg.lr_patience, cfg.lr_factor = .001, schedule, 1, .5
+        cfg.n_datasets, cfg.save_nets = steps, False
+        built, inner = [], tc.make_optim
+
+        def make_optim(*args, **kwargs):
+            trainable, opt, sch = inner(*args, **kwargs)
+            if sch is not None:
+                if never_better:
+                    sch.best = -float('inf')      # no validation loss is a new best
+                sch.step = Mock(wraps=sch.step)
+            built.append((opt, sch))
+            return trainable, opt, sch
+
+        with patch.object(tc, 'eval_outputs_chunked', wraps=tc.eval_outputs_chunked) as forward, \
+                patch.object(tc, 'make_optim', make_optim), \
+                contextlib.redirect_stdout(io.StringIO()):
+            curves, _ = tc.run_seed(cfg, 13, record_steps)
+        return forward.call_count, built, curves
+
+    def test_held_out_forward_runs_once_per_rule_per_record(self):
+        for schedule in ('plateau', 'constant'):
+            with self.subTest(schedule=schedule):
+                forwards, built, curves = self.run_loop(schedule, [0, 3, 6])
+                self.assertEqual(forwards, 3 * 2)                  # 3 records, 2 rules
+                for rule in ('local_diag_rflo', 'bptt'):
+                    self.assertEqual(len(curves[rule]['valid']), 3)
+                for _, sch in built:
+                    if schedule == 'plateau':
+                        self.assertEqual(sch.step.call_count, 3)
+                    else:
+                        self.assertIsNone(sch)
+                # No record, no held-out forward: the seven updates still run.
+                forwards, built, curves = self.run_loop(schedule, [])
+                self.assertEqual(forwards, 0)
+                self.assertEqual(curves['bptt']['valid'], [])
+
+    def test_plateau_patience_counts_records(self):
+        # Patience 1, factor 0.5, and a scheduler that never sees a new best: the rate
+        # halves at every second call. Three records in seven steps give one halving;
+        # a call after each of the seven steps would give three.
+        _, built, _ = self.run_loop('plateau', [0, 3, 6], never_better=True)
+        self.assertEqual(len(built), 2)
+        for opt, sch in built:
+            self.assertEqual(sch.step.call_count, 3)
+            self.assertAlmostEqual(opt.param_groups[0]['lr'], .001 * .5, places=15)
+        _, built, _ = self.run_loop('plateau', list(range(7)), never_better=True)
+        for opt, _ in built:
+            self.assertAlmostEqual(opt.param_groups[0]['lr'], .001 * .5 ** 3, places=15)
 
 
 class TestOptimizerChoice(unittest.TestCase):

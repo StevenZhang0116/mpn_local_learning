@@ -49,15 +49,18 @@ local loss, learning signal, eligibility rule, or forward network:
 only. The input embedding, MP layers, and main output readout retain the base rate.
 It is ignored by BPTT (auxiliary heads remain untrained), global-signal models,
 and single-MP-layer models without auxiliary heads. The default multiplier is 1.
-`--lr-schedule plateau` preserves the existing `ReduceLROnPlateau` behavior driven
-by the main validation loss; it schedules both main and active head groups. Its two
-knobs are `--lr-patience` (training steps without a new best validation loss before a
-decay; default 30) and `--lr-factor` (multiplicative decay per plateau; default 0.95).
-The historical 30 / 0.95 decays fast on a noisy validation curve (about 1000x over
-5000 steps in the October 2026 `contextdelaydm1` runs); `--lr-patience 200` decays
-roughly seven times more slowly. Both are recorded in checkpoints, `config.json`
-and the `.npz` metadata, and appear in the legacy filename as `_pat<p>_fac<f>`
-when non-default. `--lr-schedule constant` disables the scheduler, so validation loss
+`--lr-schedule plateau` runs `ReduceLROnPlateau` on the main validation loss; it
+schedules both main and active head groups. The held-out set is scored once per
+validation record, every 100 training steps, under either schedule, and the scheduler
+sees the loss at each record. Its two knobs are `--lr-patience` (validation records
+without a new best loss before a decay; default 30, which is 3000 training steps) and
+`--lr-factor` (multiplicative decay per plateau; default 0.95). Both are recorded in
+checkpoints, `config.json` and the `.npz` metadata, and appear in the legacy filename
+as `_pat<p>_fac<f>` when non-default. Runs made before 2 December 2026 scored the
+held-out set after every training step, so their patience counted training steps:
+30 / 0.95 then lowered the rates about 1000x over 5000 steps in the October 2026
+`contextdelaydm1` runs. The same command no longer reproduces such a run.
+`--lr-schedule constant` disables the scheduler, so validation loss
 cannot lower any rate. This schedule choice applies to **every** rule in the command, including
 BPTT; it does not change their gradient definitions. Per-module loss-driven
 schedulers are not introduced here.

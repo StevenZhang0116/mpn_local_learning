@@ -376,15 +376,16 @@ for record.
 
 - Do not read a two-hop failure under this routing from 30000 steps at K >= 6.
 - K=8 stays out of reach for `train_mpn.py`, and no longer for lack of time. The
-  30000-step, three-rule run at width 256 took 9.6 hours (1.15 s per step). With
-  `--mp-chains` the same step was measured at 0.16 s, and at 0.16 s and 0.23 s at widths
-  1024 and 4096. What is missing is in the task: BPTT needs more than ten times the
+  30000-step, three-rule run at width 256 took 9.6 hours (1.15 s per step, with the
+  held-out set scored after every step, as the loop then did). With `--mp-chains` and
+  the held-out set scored every 100 steps, a step was measured at 0.09 s, and at 0.09 s
+  and 0.16 s at widths 1024 and 4096. What is missing is in the task: BPTT needs more than ten times the
   steps, at least 1024 units, and an embedding scale that does not shrink with the
   width, for which `train_mpn.py` has no option.
 - K=5 at width 256 is the next harder setting that fits: BPTT holds two-hop above 0.9
   from step 48000 to 56000. The command of the saved runs with the task changed and
-  `--mp-chains` added. A step of it was measured at 0.13 s on an A100, which makes
-  80000 steps about 3 hours; without the flag a step takes 0.93 s, about 21 hours:
+  `--mp-chains` added. A step of it was measured at 0.07 s on an A100, which makes
+  80000 steps under 2 hours; without the flag a step takes 0.55 s, about 12 hours:
 
 ```bash
 python scripts/training/train_mpn.py --task twohop_K5_d15 --hidden 256 256 --no-residual \

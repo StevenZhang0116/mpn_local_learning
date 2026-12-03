@@ -161,8 +161,8 @@ initial scale.
 Under this routing a layer's memory matrix has one used entry per unit. `--mp-chains`
 keeps those entries alone: the same parameters, initial values, checkpoints and
 gradients (to rounding) for every rule and input mode. With three rules on
-`twohop_K8_d15`, a training step on an A100 takes 158 ms instead of 1145 ms at width
-256, and 228 ms at width 4096. It needs `--no-residual`, no MP-input norm and the
+`twohop_K8_d15`, a training step on an A100 takes 88 ms instead of 681 ms at width
+256, and 155 ms at width 4096. It needs `--no-residual`, no MP-input norm and the
 default `exact_spatial` signal. See
 [docs/training_and_outputs.md](docs/training_and_outputs.md#one-memory-entry-per-unit-under-fixed_random_top1---mp-chains).
 

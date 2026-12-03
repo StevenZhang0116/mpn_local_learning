@@ -313,20 +313,19 @@ N_DATASETS = 5000             # one_task.py: n_datasets = 3000 (heavy on CPU)
 BATCH = 128                   # --batch-size; validation uses 3*BATCH samples
 LR = 1e-3                     # one_task.py: lr = 1e-3
 HEAD_LR_MULT = 1.0            # auxiliary readouts only; BPTT heads are unused
-LR_SCHEDULE = "plateau"       # legacy main-loss scheduling; "constant" disables it
+LR_SCHEDULE = "plateau"       # ReduceLROnPlateau on the main validation loss; "constant" disables it
 # --optimizer. "adam" adds weight decay (REG_LAMBDA, --weight-decay) to the gradient as
 # coupled L2; "adamw" applies it decoupled and, when no coefficient is given, uses
 # PyTorch's AdamW default (tc.ADAMW_WEIGHT_DECAY). Neither decays biases.
 OPTIMIZER = "adam"
-# ReduceLROnPlateau knobs (plateau only): after LR_PATIENCE consecutive training steps
-# without a new best MAIN validation loss, every group's lr is multiplied by LR_FACTOR.
-# Historical values 30 / 0.95 decay fast on noisy validation curves (about 1000x over
-# 5000 steps in the October 2026 runs); raise the patience to decay more slowly.
-# --lr-patience / --lr-factor on CLI.
+# ReduceLROnPlateau knobs (plateau only): after LR_PATIENCE consecutive validation
+# records without a new best MAIN validation loss, every group's lr is multiplied by
+# LR_FACTOR. A record is made every LOG_EVERY training steps, so the default patience
+# of 30 is 3000 steps. --lr-patience / --lr-factor on CLI.
 LR_PATIENCE = 30
 LR_FACTOR = 0.95
 GRAD_CLIP = 10                # one_task.py: gradient_clip = 10
-LOG_EVERY = 100               # record/print accuracy every this many steps
+LOG_EVERY = 100               # score the held-out set and print a record every this many steps
 # Output dirs anchored to the project root so they land at <root>/figure etc.
 # regardless of the working directory the script is run from.
 FIG_DIR = str(_bootstrap.ROOT / "figure")        # saved figures and their plot data (.npz)
@@ -892,15 +891,16 @@ def parse_arguments(argv=None):
                         "ignored by bptt and models without auxiliary heads. Does not "
                         "scale the local loss or learning signal. Default: %(default)s.")
     g.add_argument("--lr-schedule", choices=["plateau", "constant"], default=LR_SCHEDULE,
-                   help="plateau: ReduceLROnPlateau on main validation loss (legacy); "
+                   help="plateau: ReduceLROnPlateau on main validation loss, checked at "
+                        "every validation record; "
                         "constant: keep initial main/head rates throughout training, "
                         "independent of validation loss. Applies to every rule, "
                         "including bptt. Default: %(default)s.")
     g.add_argument("--lr-patience", type=int, default=LR_PATIENCE,
-                   help="plateau only: training steps without a new best main validation "
-                        "loss before every learning rate is multiplied by --lr-factor. "
-                        "Larger = slower decay (the historical 30 decayed about 1000x over "
-                        "5000 steps). Default: %(default)s.")
+                   help="plateau only: validation records without a new best main "
+                        "validation loss before every learning rate is multiplied by "
+                        "--lr-factor. A record is made every 100 training steps. "
+                        "Larger = slower decay. Default: %(default)s.")
     g.add_argument("--lr-factor", type=float, default=LR_FACTOR,
                    help="plateau only: multiplicative learning-rate decay per plateau, "
                         "0 < factor < 1. Default: %(default)s.")

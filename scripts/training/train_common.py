@@ -126,11 +126,13 @@ class RunConfig:
     # Auxiliary heads only; the main readout remains at lr. BPTT ignores this
     # multiplier because its auxiliary heads never participate in the loss.
     head_lr_mult: float = 1.0
-    # plateau: legacy main-validation-loss scheduling; constant: no scheduler.
+    # plateau: ReduceLROnPlateau on the main validation loss; constant: no scheduler.
     lr_schedule: str = "plateau"
     # ReduceLROnPlateau knobs (plateau only): multiply every group's lr by lr_factor
-    # after lr_patience consecutive non-improving validation steps. The defaults are
-    # the historical values; a larger patience decays more slowly.
+    # after lr_patience consecutive validation records without a new best loss. The
+    # held-out set is scored at the record steps (every log_every training steps), so
+    # the patience counts records, not training steps. A larger patience decays more
+    # slowly.
     lr_patience: int = 30
     lr_factor: float = 0.95
     # One of OPTIMIZERS. The weight-decay coefficient is train_params['reg_lambda'].
@@ -436,9 +438,10 @@ def make_optim(net, lr, weight_decay=0.0, *, head_lr_mult=1.0,
     The default keeps the original parameter-group layout and scheduler exactly.
     Head-only LR overrides never affect main parameters or a BPTT baseline.
     Returns (trainable, optimizer, scheduler); constant returns scheduler=None.
-    lr_patience / lr_factor are the plateau scheduler's patience (steps without a
-    new best validation loss) and decay factor; the defaults are the historical
-    30 / 0.95, and --lr-schedule constant ignores both.
+    lr_patience / lr_factor are the plateau scheduler's patience (calls of its step()
+    without a new best validation loss; run_seed calls it once per validation record)
+    and decay factor; the defaults are 30 / 0.95, and --lr-schedule constant ignores
+    both.
     """
     validate_optim_options(lr, head_lr_mult, lr_schedule, lr_patience, lr_factor,
                            optimizer, weight_decay)
@@ -644,7 +647,7 @@ def run_seed(cfg, seed, record_steps):
 
     # Per-rule wall time, split into forward / backward / optimizer phases and
     # averaged over each logging window (single-step timings are too noisy). The
-    # held-out eval is NOT timed (shared across rules). Phases:
+    # held-out eval is NOT timed (it runs at the record steps only). Phases:
     #   fwd — the forward pass that produces the gradients: for BPTT the unrolled
     #         forward+M loop; for the local rules the whole forward+eligibility loop
     #         (which IS the gradient computation — forward-mode, no backward).
@@ -721,20 +724,20 @@ def run_seed(cfg, seed, record_steps):
                 torch.cuda.synchronize()
             t_opt[rule] += time.perf_counter() - t0
 
-            # Legacy plateau uses the UPDATED net's main validation loss.
-            # Constant mode still evaluates this loss, but it cannot affect LR.
-            # The held-out set can be larger than the training batch (valid_n_batch
-            # = batch*3 by default), so run the forward in chunks of cfg.batch to
-            # bound peak memory (prevents CUDA OOM); validation samples don't
-            # interact, so the loss is computed ONCE on the concatenated outputs
-            # (its normalizer — 1/N for MSE, 1/n_scored for CE — is then applied
-            # over the full held-out set, exact; no per-chunk averaging).
-            v_out = eval_outputs_chunked(cfg, net, v_inputs, cfg.batch)
-            v_loss, _ = val_loss_fn(v_out, v_labels, v_mask)
-            if sch is not None:
-                sch.step(v_loss.item())
-
             if step in record_set:
+                # The held-out set is scored at the record steps only, whatever the
+                # schedule, on the UPDATED net. The plateau scheduler sees the main
+                # validation loss here, so its patience counts records.
+                # The held-out set can be larger than the training batch (valid_n_batch
+                # = batch*3 by default), so run the forward in chunks of cfg.batch to
+                # bound peak memory (prevents CUDA OOM); validation samples don't
+                # interact, so the loss is computed ONCE on the concatenated outputs
+                # (its normalizer — 1/N for MSE, 1/n_scored for CE — is then applied
+                # over the full held-out set, exact; no per-chunk averaging).
+                v_out = eval_outputs_chunked(cfg, net, v_inputs, cfg.batch)
+                v_loss, _ = val_loss_fn(v_out, v_labels, v_mask)
+                if sch is not None:
+                    sch.step(v_loss.item())
                 train_acc = try_accuracy(task, net, grads["outputs"], labels, mask,
                                          inputs, isvalid=False)
                 valid_acc = try_accuracy(task, net, v_out, v_labels, v_mask, v_inputs,

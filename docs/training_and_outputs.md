@@ -434,25 +434,32 @@ float64). A 200-step run of the command above at K=4 and width 128, in float32 o
 GPU, logged the same accuracies, losses and gradient cosines with and without the flag,
 to every printed digit. Two things differ.
 
-**Cost.** Milliseconds per training step of the whole loop with the three rules above
-(each rule's gradient, update and validation forward), on one A100, float32, batch 128,
-two MP layers unless stated:
+**Cost.** Milliseconds per training step with the three rules above (each rule's
+gradient and update), on one A100, float32, batch 128, two MP layers unless stated:
 
 | Task and width | Without the flag | `--mp-chains` |
 |---|---|---|
-| `twohop_K8_d15`, 256 | 1145 | 158 |
-| `twohop_K8_d15`, 256, `--input-mode match` | 915 | 137 |
-| `twohop_K5_d15`, 256 | 928 | 131 |
-| `twohop_K4_d15`, 256 | 857 | 121 |
-| `twohop_K4_d15`, 128 | 317 | 120 |
-| `twohop_K8_d15`, 1024 | not measured | 158 |
-| `twohop_K8_d15`, 4096 | not measured | 228 |
-| `twohop_K8_d15`, 256, four MP layers | not measured | 282 |
+| `twohop_K8_d15`, 256 | 681 | 88 |
+| `twohop_K8_d15`, 256, `--input-mode match` | 455 | 66 |
+| `twohop_K5_d15`, 256 | 551 | 73 |
+| `twohop_K4_d15`, 256 | 509 | 68 |
+| `twohop_K4_d15`, 128 | 207 | 68 |
+| `twohop_K8_d15`, 1024 | not measured | 88 |
+| `twohop_K8_d15`, 4096 | not measured | 155 |
+| `twohop_K8_d15`, 256, four MP layers | not measured | 163 |
+| `contextdelaydm1`, 256, `--input-mode diag_mtrace` | not measured | 307 |
+| `contextdelaydm1`, 256, `--input-mode diag_mtrace`, four MP layers | not measured | 516 |
 
 With the flag the time is set by the number of small operations per trial step, so it
-grows with the trial length and the depth and hardly with the width. About 70 of the
-158 ms are the validation forward, which the loop runs after every update of every
-rule, in three chunks of the batch size.
+grows with the trial length and the depth and hardly with the width: a
+`contextdelaydm1` trial has about 145 steps.
+
+The table leaves out the validation forward. The loop scores the held-out set at the
+validation records only, every 100 training steps, for every rule and in three chunks
+of the batch size. One such forward for the three rules takes about as long as one
+training step (70 ms for `twohop_K8_d15` at width 256, 320 ms for `contextdelaydm1`).
+Until 2 December 2026 the loop ran it after every update, which about doubled the time
+of a run.
 
 **How the local rules are computed.** By automatic differentiation instead of forward
 traces. With one synapse per unit, each local rule is the gradient of the outputs
