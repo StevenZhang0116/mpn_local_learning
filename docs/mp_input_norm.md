@@ -83,8 +83,9 @@ same loop gain — it makes that gain uniform across layers, rows and time.
 
 ## Measurements
 
-On `contextdelaydm1` with `--hidden 64 64 64`
-(`notebooks/rflo_trace_gain.py --mp-input-norm rms --eta ETA --lam 0.99`, batch 8):
+On `contextdelaydm1` with `--hidden 64 64 64`, one batch of 8 trials, with exact
+row-local and diagonal RFLO run on the same forward trajectory and compared with
+BPTT. The single-batch script that took these numbers is no longer in the repository.
 
 | setting | row gain > 1 (per step, layers 1–3) | diagonal gain > 1 | max trace at the end | cos vs BPTT (exact / diag) |
 |---|---|---|---|---|
@@ -95,13 +96,13 @@ On `contextdelaydm1` with `--hidden 64 64 64`
 | `rms, eta=0.003` (0.3) | 0–0.2 % | 0 % | 0.5–1.5 | 0.99–1.0 / 0.98–0.99 |
 | `rms, eta=0.015, lam=0.95` (0.3) | 0–0.2 % | 0 % | 0.8–3 | 0.94–1.0 / 0.89–0.97 |
 
-The control row (added after the merge, from the same diagnostic with the same seed
+The control row (added after the merge, from the same measurement with the same seed
 and batch) shows that on this task the whole improvement over the default row comes
 from the smaller `eta`, not from the norm: without the norm the stream has
 `||x||**2 < d` (tanh activities plus the embedding), so at the same `eta` its loop
 gain is lower still and its traces smaller. What the norm buys is scale invariance —
 the same `eta` gives the same loop gain whatever the fan-in, activity level or
-residual-stream depth — which a single-task, no-residual diagnostic does not
+residual-stream depth — which a single-task, no-residual measurement does not
 exercise; whether that matters for training has to be settled by paired runs
 (`--seed`, same `--eta`, norm on/off).
 
@@ -109,8 +110,7 @@ So with the norm on (multiplicative MPN), `eta ≈ 0.3*(1-lambda)` keeps every l
 without `--rflo-trace-rho` (the capped and uncapped diagonal variants then
 coincide), while the modulation still reaches `O(0.1)` per synapse. The condition
 depends on the weights, so a run that grows `W` substantially may re-enter the
-unstable regime; `rflo_trace_gain.py` reports the exceedance fractions for a
-saved configuration. Trace boundedness is not a convergence guarantee.
+unstable regime. Trace boundedness is not a convergence guarantee.
 
 ## Jacobian
 
@@ -183,6 +183,5 @@ tag gains `-skip0`.
   `_cross_layer_correction(..., x_in, prev_xin, prev_norm=...)`, the local loop
   and the custom-loss pre-pass.
 * `scripts/training/train_mpn.py`, `scripts/training/train_common.py`: CLI, `net_params`, metadata,
-  notes. `notebooks/rflo_trace_gain.py`: `--mp-input-norm / --mp-input-norm-skip-first /
-  --eta / --lam`.
+  notes.
 * `tests/test_mp_input_norm.py`: see `tests/README.md`.

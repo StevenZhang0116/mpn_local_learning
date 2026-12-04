@@ -76,7 +76,7 @@ learning rate 0.001, and 100000 steps for each of `bptt`, `local_direct` and
 |---|---|---|
 | baseline | `dmpn_contextdelaydm1_20261201_224454_ebc133b7fe23` | tanh, `--eta 0.3 --lam 0.99`, hard bound; seed 0 |
 | η 0.03 | `dmpn_contextdelaydm1_20261202_180111_cbef9d114a5a` | baseline with `--eta 0.03`; seeds 0 and 1 |
-| η 0.03, λ 0.999 | `dmpn_contextdelaydm1_20261202_231903_d4ee1e2b3e31` | baseline with `--eta 0.03 --lam 0.999`; seed 0 (seed 1 was still training) |
+| η 0.03, λ 0.999 | `dmpn_contextdelaydm1_20261202_231903_d4ee1e2b3e31` | baseline with `--eta 0.03 --lam 0.999`; seed 0 (seed 1 was stopped after step 92800 and saved no network) |
 | soft bound | `dmpn_contextdelaydm1_20261202_232351_92a4358c276e` | baseline with `--modulation-mode scaled_tanh`; seed 0 |
 | ReLU | `dmpn_contextdelaydm1_20261202_232118_25f8170e3e79` | baseline with `--activation relu`; seed 0 |
 

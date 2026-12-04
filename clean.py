@@ -7,9 +7,6 @@ Targets (the contents of each directory; the directories themselves are kept):
     figure/                                training figures and the .npz behind each
     log/                                   console logs (log/<run-id>.log)
     notebooks/compare_mpn_rnn_performance/ analysis outputs
-    notebooks/diagnose_gradients/          analysis outputs
-    notebooks/rflo_trace_gain/             analysis outputs
-    notebooks/verify_rflo_scaling/         analysis outputs
     notebooks/visualize_trained_networks/  analysis outputs
 All of them are git-ignored output folders written by scripts/training/train_mpn.py,
 scripts/training/train_rnn.py and the notebooks/*.py analysis scripts.
@@ -42,9 +39,6 @@ TARGET_DIRS = {
     "figure": "figure",
     "log": "log",
     "compare_mpn_rnn_performance": "notebooks/compare_mpn_rnn_performance",
-    "diagnose_gradients": "notebooks/diagnose_gradients",
-    "rflo_trace_gain": "notebooks/rflo_trace_gain",
-    "verify_rflo_scaling": "notebooks/verify_rflo_scaling",
     "visualize_trained_networks": "notebooks/visualize_trained_networks",
 }
 

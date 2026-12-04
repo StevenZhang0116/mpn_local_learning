@@ -553,9 +553,8 @@ output remains visible in the terminal. No extra flag is needed; importing
 
 `clean.py` (project root) deletes STALE OUTPUTS only: the contents of
 `checkpoints/`, `figure/`, `log/` and the
-`notebooks/compare_mpn_rnn_performance/`, `notebooks/diagnose_gradients/`,
-`notebooks/rflo_trace_gain/`, `notebooks/verify_rflo_scaling/`,
-`notebooks/visualize_trained_networks/` output folders.
+`notebooks/compare_mpn_rnn_performance/` and `notebooks/visualize_trained_networks/`
+output folders.
 Dry run by default; `python clean.py --run` deletes, `--keep '<glob>'` spares matching
 entries, positional names limit it to some folders. `utils/clean.py` forwards to it.
 

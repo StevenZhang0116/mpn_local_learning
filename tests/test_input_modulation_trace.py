@@ -281,7 +281,7 @@ class TestPairedInputMode(unittest.TestCase):
                         torch.testing.assert_close(parameter.grad, actual[key], rtol=0, atol=0)
 
     def test_direct_gradient_methods_resolve_the_requested_rule(self):
-        # A diagnostic can call a local method on a net configured as BPTT.
+        # A local method can be called on a net configured as BPTT.
         x, y, mask, _ = data()
         net, _ = make_net(rule='bptt', input_mode='paired', kind='hebb_pre')
         for rule in ('local_direct', 'local_diag_rflo'):

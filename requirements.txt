@@ -6,5 +6,5 @@ torch>=2.5.1
 numpy>=2.0.1
 scipy>=1.13.1
 matplotlib>=3.9.4
-# test_analysis_scripts.py and test_gradient_diagnostics.py open the saved figures
+# test_analysis_scripts.py opens the saved figures
 pillow

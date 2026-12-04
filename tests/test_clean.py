@@ -33,8 +33,8 @@ def make_fake_root(tmp):
     (root / "figure" / "a.png").write_bytes(b"p" * 10)
     (root / "figure" / "a.npz").write_bytes(b"n" * 10)
     (root / "log" / "a.log").write_text("log\n")
-    (root / "notebooks" / "diagnose_gradients" / "r1").mkdir()
-    (root / "notebooks" / "diagnose_gradients" / "r1" / "summary.json").write_text("{}")
+    (root / "notebooks" / "compare_mpn_rnn_performance" / "r1").mkdir()
+    (root / "notebooks" / "compare_mpn_rnn_performance" / "r1" / "summary.json").write_text("{}")
     (root / "notebooks" / "visualize_trained_networks" / "w.png").write_bytes(b"w")
     # a symlink inside an output dir pointing at CODE must be unlinked, never followed
     outside = root / "scripts" / "precious.txt"
@@ -90,7 +90,7 @@ class TestClean(unittest.TestCase):
             # untouched dirs
             self.assertTrue((root / "figure" / "a.npz").is_file())
             self.assertTrue((root / "figure" / "a.png").is_file())
-            self.assertTrue((root / "notebooks" / "diagnose_gradients" / "r1" / "summary.json").is_file())
+            self.assertTrue((root / "notebooks" / "compare_mpn_rnn_performance" / "r1" / "summary.json").is_file())
 
     def test_refuses_non_project_root_and_unknown_target(self):
         with tempfile.TemporaryDirectory() as tmp:

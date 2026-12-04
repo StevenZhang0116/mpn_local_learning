@@ -17,9 +17,6 @@ temp_figure/
 # Saved analysis figures and metrics
 /notebooks/visualize_trained_networks/
 /notebooks/compare_mpn_rnn_performance/
-/notebooks/diagnose_gradients/
-/notebooks/verify_rflo_scaling/
-/notebooks/rflo_trace_gain/
 /scripts/analysis/contextdelaydm_errors/
 /scripts/analysis/embedding_credit_paths/
 /scripts/analysis/top1_chains/

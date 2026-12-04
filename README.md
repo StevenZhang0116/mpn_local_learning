@@ -47,8 +47,7 @@ Readout gradients are always exact. `--mp-type mult` (default) uses
   reads saved networks: `contextdelaydm_errors.py` (where the angle accuracy of a
   `contextdelaydm` run is lost). `illustrations/` holds the script that draws a
   `fixed_random_top1` network as its chains, and the figure it writes.
-- `notebooks/` — standalone analysis scripts (trained-network figures, gradient and
-  trace diagnostics, MPN-vs-RNN curves).
+- `notebooks/` — standalone analysis scripts (trained-network figures, MPN-vs-RNN curves).
 - `tests/` — rule-correctness and integration tests; see [tests/README.md](tests/README.md).
 - `docs/` — the detailed documentation indexed below.
 - `clean.py` — deletes stale outputs (dry run by default).
@@ -225,6 +224,6 @@ python scripts/training/train_mpn.py --net dmpn --task wh_mid --hidden 16 16 \
 | `--mp-type`, modulation bounds, `--optimizer`, `--weight-decay`, `--lam`, `--eta`, `--rflo-trace-rho`, `--residual-scale` | [docs/plasticity_settings.md](docs/plasticity_settings.md) |
 | Additive MPN equations and tests | [docs/additive_mpn.md](docs/additive_mpn.md) |
 | `--mp-input-norm rms`: equations, trace-gain measurements | [docs/mp_input_norm.md](docs/mp_input_norm.md) |
-| Analysis and diagnostic scripts in `notebooks/` and `scripts/analysis/` | [docs/analysis_scripts.md](docs/analysis_scripts.md) |
+| Analysis scripts in `notebooks/` and `scripts/analysis/` | [docs/analysis_scripts.md](docs/analysis_scripts.md) |
 | Two-hop recall under `fixed_random_top1`: steps, chains and initial scale, from chain-model runs | [docs/fixed_random_top1_twohop.md](docs/fixed_random_top1_twohop.md) |
 | `contextdelaydm1`: where the angle accuracy is lost, from the networks five runs saved | [docs/contextdelaydm1_errors.md](docs/contextdelaydm1_errors.md) |

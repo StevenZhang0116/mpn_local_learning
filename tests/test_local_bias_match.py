@@ -91,8 +91,8 @@ class TestLocalBiasMatch(unittest.TestCase):
             self.assert_grads_equal(getattr(net, methods[rule])(x, y, mask),
                                     getattr(ref, methods[rule])(x, y, mask))
             self.assertEqual(net.learning_rule, 'bptt')
-        # Cloning, changing the declared rule and gradient diagnostics must also
-        # preserve the requested policy; resolution cannot be a one-time preset.
+        # Cloning and changing the declared rule must also preserve the requested
+        # policy; resolution cannot be a one-time preset.
         for rule in (*MODES, 'local_exact_rowlocal', 'local_diag_rflo'):
             net.learning_rule = rule
             clone = copy.deepcopy(net)

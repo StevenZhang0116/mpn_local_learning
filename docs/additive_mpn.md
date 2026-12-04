@@ -91,8 +91,7 @@ bounds give equal modulation strength. No automatic retuning of eta is applied.
 
 The model type is saved in `net_params.ml_params.mp_type`; old configurations
 without it remain multiplicative. Existing saved `M_bounds` buffers load from
-state_dict as usual. Diagnostic CSV fields with legacy `wa_*` names measure the
-actual eligibility correction: W*A for mult, A for add.
+state_dict as usual.
 
 ## Validation
 

@@ -19,9 +19,6 @@ import train_common
 from test_input_modulation_trace import make_net, data
 from validate_local_learning import build_net as make_single_net, diag_rflo_reference
 
-sys.path.insert(0, str(_bootstrap.ROOT / "notebooks"))
-import diagnose_gradients as diagnostic
-
 
 class TestRFLOTraceGain(unittest.TestCase):
     def build(self, rho, **kwargs):
@@ -54,12 +51,11 @@ class TestRFLOTraceGain(unittest.TestCase):
         for layer in baseline.mp_layers:
             layer.rflo_trace_rho = None
         batch = data()[:3]
-        actual = diagnostic.diagnose(capped, batch)
-        expected = diagnostic.diagnose(baseline, batch)
-        self.assertTrue(all(r["trace_gain_clipped_fraction"] == 0 for r in actual["trace_rows"]))
-        for key, value in expected["gradients"]["local_diag_rflo"].items():
-            torch.testing.assert_close(actual["gradients"]["local_diag_rflo"][key], value,
-                                       rtol=1e-10, atol=1e-12)
+        # At this eta the gain lam + k*W stays next to lam = .5, well inside the cap.
+        actual = capped.local_diag_rflo_gradients(*batch)
+        expected = baseline.local_diag_rflo_gradients(*batch)
+        for key in capped._trainable_params():
+            torch.testing.assert_close(actual[key], expected[key], rtol=1e-10, atol=1e-12)
 
     @torch.no_grad()
     def test_constant_drive_is_bounded_instead_of_exponential(self):
@@ -103,7 +99,6 @@ class TestRFLOTraceGain(unittest.TestCase):
                     # Force a zero eligibility factor to catch unsafe E/factor division.
                     layer.A[0, 0, 1] = 1 / 3
                     explicit = deepcopy(layer)
-                    recorder = diagnostic.TraceRecorder(net)
                     x = torch.tensor([[0., 1.], [1., -2.], [.5, 2.]], dtype=torch.double)
                     phi = torch.tensor([[1., .2], [.6, 1.], [.8, .5]], dtype=torch.double)
                     post = torch.tensor([[.8, -.5], [.4, .9], [1., -.7]], dtype=torch.double)
@@ -150,8 +145,7 @@ class TestRFLOTraceGain(unittest.TestCase):
                     torch.testing.assert_close(grad_w, expected_g, rtol=1e-12, atol=1e-12)
                     torch.testing.assert_close(grad_w, torch.einsum("Bi,BiI->iI", ell, E))
                     torch.testing.assert_close(grad_b, (ell*R).sum(0))
-                    self.assertEqual(recorder.rows[0]["trace_gain_clipped_fraction"],
-                                     clipped_gains / expected_A.numel())
+                    self.assertGreater(clipped_gains, 0)  # the cap binds in this reference
                     if bias == "exact":
                         torch.testing.assert_close(layer.Q, explicit.Q)
 
@@ -239,14 +233,12 @@ class TestRFLOTraceGain(unittest.TestCase):
             actual = loaded.sequence_gradients(*data()[:3])
             for key in net._trainable_params():
                 torch.testing.assert_close(actual[key], expected[key], rtol=0, atol=0)
+            # A checkpoint saved before the cap existed has no such field.
             checkpoint = torch.load(path, weights_only=False)
-            rebuilt, settings = diagnostic.build_model(checkpoint, torch.device("cpu"), torch.double)
-            self.assertEqual(settings["rflo_trace_rho"], .95)
-            report = diagnostic.diagnose(rebuilt, data()[:3])
-            self.assertGreater(max(r["trace_gain_clipped_fraction"] for r in report["trace_rows"]), 0)
             del checkpoint["net_params"]["ml_params"]["rflo_trace_rho"]
-            legacy, settings = diagnostic.build_model(checkpoint, torch.device("cpu"), torch.double)
-            self.assertIsNone(settings["rflo_trace_rho"])
+            torch.save(checkpoint, path)
+            with contextlib.redirect_stdout(io.StringIO()):
+                legacy = train_mpn.load_net(path, device=torch.device("cpu"), dtype=torch.double)
             self.assertTrue(all(layer.rflo_trace_rho is None for layer in legacy.mp_layers))
 
 

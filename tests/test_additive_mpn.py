@@ -389,28 +389,6 @@ class TestAdditiveMPN(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'mp_type'):
             make_net(mp_type='bad')
 
-    def test_additive_trace_diagnostics(self):
-        sys.path.insert(0, str(_bootstrap.ROOT/'notebooks'))
-        import diagnose_gradients as diagnostic
-        net, _ = make_net(rule='local_diag_rflo', rho=.4)
-        layer = net.mp_layers[0]
-        layer.reset_state(B=2)
-        layer.reset_diag_rflo_state(B=2)
-        with torch.no_grad():
-            layer.W.fill_(-8.)  # Multiplicative formulas would report different metrics.
-            layer.A.fill_(.25)
-            layer.M.fill_(.1)
-            recorder = diagnostic.TraceRecorder(net)
-            x = torch.ones(2, 3, dtype=torch.double)
-            phi = ell = torch.ones(2, 3, dtype=torch.double)
-            eta, lam = layer._eta_lam_full()
-            layer._local_step_diag(x, phi, ell, eta, lam)
-        row = recorder.rows[0]
-        self.assertEqual(row['base_rms'], 1.)
-        self.assertEqual(row['wa_rms'], .25)
-        self.assertEqual(row['factor_rms'], 1.25)
-        self.assertEqual(row['trace_gain_clipped_fraction'], 1.)
-
 
 class TestAdditiveSurface(unittest.TestCase):
     def test_contextdelaydm1_short_training(self):

@@ -114,11 +114,7 @@ row-local, and BPTT gradients do not use this cap. For an isolated comparison,
 use `--input-mode match --local-bias-mode direct --cross-layer-steps 0`.
 
 The cap is saved as `net_params.ml_params.rflo_trace_rho` in checkpoints and
-`config.json`, and restored by the diagnostic script. Legacy checkpoints with
-no such field use the original recurrence. Diagnostic `summary.json` records
-the setting; trace CSVs include `trace_gain_clipped_fraction`, the fraction of
-candidate gains outside `[-rho,rho]` before update masks/write gates (zero when
-the cap is disabled).
+`config.json`. Legacy checkpoints with no such field use the original recurrence.
 
 ## Residual branch scaling (`--residual-scale`)
 
