@@ -83,6 +83,11 @@ learning rate 0.001, and 100000 steps for each of `bptt`, `local_direct` and
 A run with four MP layers (`dmpn_contextdelaydm1_20261201_224932_e35a101a1d04`) was
 stopped at step 87200 and saved no network, so it is not on this page.
 
+A run's networks are in `checkpoints/<run>/` and its training log is `log/<run>.log`.
+The training figures and the `.npz` behind them, of the baseline, η 0.03, soft-bound
+and ReLU runs, were moved from `figure/` to `temp_figure/` by `utils/move_figures.py`.
+The η 0.03, λ 0.999 run and the four-layer run were stopped before they wrote theirs.
+
 Every network was run on the same 20000 new trials (trial seed 0), drawn like the
 training and validation batches, which gives 969616 scored steps. The angle accuracy
 the script recomputes differs from `compute_acc`'s by one scored step for two of the 18

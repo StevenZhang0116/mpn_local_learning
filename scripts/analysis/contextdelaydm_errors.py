@@ -79,6 +79,10 @@ import train_mpn  # noqa: E402
 from run_logging import rename_active_log, tee_output  # noqa: E402
 
 NAME = Path(__file__).stem
+# The saved contextdelaydm1 runs this was written for are listed in
+# docs/contextdelaydm1_errors.md. Their networks are in checkpoints/ and their logs in
+# log/, under the run's name; their training figures and .npz were moved from figure/ to
+# temp_figure/ by utils/move_figures.py. The script reads the networks only.
 TASKS = {"contextdelaydm1": 1, "contextdelaydm2": 2}        # task -> attended modality
 SMALL = 5e-2    # compute_acc counts a direction output smaller than this as zero
 SKIP = 0.25     # share of the response compute_acc leaves unscored at its start
