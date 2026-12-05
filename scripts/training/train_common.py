@@ -23,7 +23,7 @@ import json
 import os
 import time
 from dataclasses import dataclass
-from typing import Callable
+from typing import Callable, Optional
 
 import numpy as np
 import torch
@@ -179,6 +179,12 @@ class RunConfig:
     # model under fixed_random_top1 with one memory entry per unit. Recorded in the tag,
     # config.json and the log header only when on.
     mp_chains: bool = False
+    # Co-activation penalty on what each MP layer reads (MPN: --coactivation-reg; see
+    # mpn.DeepMultiPlasticNet coactivation_reg). None = off. Otherwise the weight beta
+    # (0 = measured only); the net reads it from net_params. Recorded in the tag,
+    # config.json, the .npz and the log header, and each record then logs the per-layer
+    # mean co-activation of the training batch (also kept as coactivation_L<n> curves).
+    coactivation_reg: Optional[float] = None
 
 
 # ─── Path helpers (read the passed cfg, i.e. the caller's live globals) ───────
@@ -198,6 +204,8 @@ def param_tag(cfg):
         tag += f"_winit-{cfg.mp_weight_init_scale}"
     if getattr(cfg, "mp_chains", False):
         tag += "_chains"
+    if getattr(cfg, "coactivation_reg", None) is not None:
+        tag += f"_coact{cfg.coactivation_reg:g}"
     if getattr(cfg, "mp_input_norm", "none") != "none":
         tag += f"_mpnorm-{cfg.mp_input_norm}"
         if getattr(cfg, "mp_input_norm_skip_first", False):
@@ -672,6 +680,7 @@ def run_seed(cfg, seed, record_steps):
         step_aux = {}    # per-rule [(head loss, head train acc)] at record steps (local heads)
         step_rates = {}  # effective post-scheduler rates (for the NEXT update)
         step_query_acc = {}
+        step_coact = {}  # per-rule [mean co-activation per MP layer] at record steps
         for rule in cfg.rules_to_run:
             net = nets[rule]
             trainable, opt, sch = optims[rule]
@@ -758,6 +767,13 @@ def run_seed(cfg, seed, record_steps):
                 step_log[rule] = (train_acc, valid_acc, train_loss, valid_loss,
                                   opt.param_groups[0]["lr"])
                 step_rates[rule] = learning_rate_snapshot(net, opt)
+                # Co-activation of each MP layer's input on this training batch, at
+                # the weights the update started from (only with --coactivation-reg).
+                coact = grads.get("coactivation")
+                if coact is not None:
+                    step_coact[rule] = [float(value) for value in coact]
+                    for n, value in enumerate(step_coact[rule]):
+                        curves[rule].setdefault(f"coactivation_L{n}", []).append(value)
                 # Local readout heads (local rules under a local learning_signal):
                 # each head's train loss + train accuracy on this batch, logged
                 # BESIDE the main readout's (never mixed into it).
@@ -807,6 +823,9 @@ def run_seed(cfg, seed, record_steps):
                     print(f"    {' ' * 6}  {'':<{label_w}}   validation  {by_query}")
                 rates_txt = "  ".join(f"{name}={rate:.2e}" for name, rate in step_rates[r].items())
                 print(f"    {' ' * 6}  {'':<{label_w}}   lr(next)  {rates_txt}")
+                if r in step_coact:
+                    coact_txt = "  ".join(f"L{n}={value:.4f}" for n, value in enumerate(step_coact[r]))
+                    print(f"    {' ' * 6}  {'':<{label_w}}   coactivation  {coact_txt}")
                 # Local readout heads: one indented sub-line per rule that has them
                 # (head index = the MP layer it reads; the top layer is the main readout).
                 aux = step_aux.get(r)
@@ -1001,6 +1020,8 @@ def save_plot_data(cfg, record_steps, runs, agg, path=None,
         # what the stored curves represent, so replot renders the right axes
         "metric": cfg.metric, "acc_label": cfg.acc_label,
     }
+    if getattr(cfg, "coactivation_reg", None) is not None:
+        out["coactivation_reg"] = cfg.coactivation_reg
     for r in cfg.rules_to_run:
         for split in runs[r]:
             out[f"runs__{r}__{split}"] = np.asarray(runs[r][split], dtype=float)
@@ -1128,6 +1149,8 @@ def save_config(cfg, path=None):
             record["mp_weight_init_gains"] = [mp_weight_init_gain(w, routing, mode) for w in widths]
         if getattr(cfg, "mp_chains", False):
             record["mp_chains"] = True
+        if getattr(cfg, "coactivation_reg", None) is not None:
+            record["coactivation_reg"] = cfg.coactivation_reg
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "w") as fh:
             json.dump(record, fh, indent=2)
@@ -1208,6 +1231,7 @@ def run_experiment(cfg):
           f"{f'  (activation: {cfg.activation})' if getattr(cfg, 'activation', 'tanh') != 'tanh' else ''}"
           f"{f'  (MP-input routing: {cfg.mp_input_routing})' if getattr(cfg, 'mp_input_routing', 'dense') != 'dense' else ''}"
           f"{'  (chain computation)' if getattr(cfg, 'mp_chains', False) else ''}"
+          f"{f'  (co-activation penalty: {cfg.coactivation_reg:g})' if getattr(cfg, 'coactivation_reg', None) is not None else ''}"
           f"{f'  (MP-input norm: {cfg.mp_input_norm}' + (', layer 0 un-normalized' if getattr(cfg, 'mp_input_norm_skip_first', False) else '') + ')' if getattr(cfg, 'mp_input_norm', 'none') != 'none' else ''}"
           f"{f'  (residual scale={cfg.residual_scale:g})' if getattr(cfg, 'mp_residual', False) else ''}"
           f"{f'  (cross-layer x{cfg.cross_layer_steps})' if getattr(cfg, 'cross_layer_steps', 0) else ''}"
@@ -1279,13 +1303,15 @@ def run_experiment(cfg):
                   if getattr(cfg, "mp_residual", False) else "")
     xl_note = (f", cross-layer x{cfg.cross_layer_steps}"
                if getattr(cfg, "cross_layer_steps", 0) else "")
+    coact_note = (f", co-activation penalty {cfg.coactivation_reg:g}"
+                  if getattr(cfg, "coactivation_reg", None) is not None else "")
     inmode_note = ("" if getattr(cfg, "input_mode", "match") == "match"
                    else f", input={cfg.input_mode}")
     signal_note = ("" if getattr(cfg, "learning_signal", "global") == "global"
                    else f", signal={cfg.learning_signal}"
                    + (f" (alpha={cfg.local_signal_alpha:g})" if cfg.learning_signal == "mixed" else ""))
     plot(cfg, record_steps, agg, cfg.rules_to_run,
-         f"(mean ± std over {cfg.n_runs} runs, {arch_suffix(cfg)}{act_note}{inorm_note}{mpnorm_note}{routing_note}{resid_note}{xl_note}{inmode_note}{signal_note})",
+         f"(mean ± std over {cfg.n_runs} runs, {arch_suffix(cfg)}{act_note}{inorm_note}{mpnorm_note}{routing_note}{resid_note}{xl_note}{coact_note}{inmode_note}{signal_note})",
          fig_path(cfg), reference=reference)
 
     # Gradient-alignment-vs-BPTT figure (only when the diagnostic produced data).

@@ -86,7 +86,7 @@ They are project-root-relative, independent of the working directory:
   `random_batch` below. Each row includes angle accuracy, stimulus accuracy,
   and masked MSE loss on that mode's trials. Matching metrics share y-axis
   limits across rows. MSE uses the training cost mask and averages over all
-  batch/time/output elements, excluding weight regularization.
+  batch/time/output elements, excluding any regularization term.
 - `notebooks/compare_mpn_rnn_performance/`: combined learning curves;
   filenames include a source-pair identifier to distinguish different runs.
   Supply both `--mpn-file` and `--rnn-file`. The script reads task, hidden widths,

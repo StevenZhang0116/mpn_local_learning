@@ -91,6 +91,11 @@ Supported signal/input combinations for `dmpn` runs with local rules:
 ([training_and_outputs.md](training_and_outputs.md#one-memory-entry-per-unit-under-fixed_random_top1---mp-chains)),
 takes the `exact_spatial` row with `--cross-layer-steps 0`.
 
+`--coactivation-reg`, the penalty on the co-activation of MP-layer inputs
+([plasticity_settings.md](plasticity_settings.md#co-activation-penalty-on-mp-layer-inputs---coactivation-reg)),
+takes the `exact_spatial` row with either `--cross-layer-steps`: its gradient enters the
+same-time signal at each layer boundary and needs that pathway as it is.
+
 `--input-mode exact` under a global signal and `--input-mode three_factor` under `bptt`
 are hybrids (a BPTT embedding gradient in a local run, or a local embedding rule in the
 BPTT baseline); the console's per-rule line records what each rule actually runs, e.g.

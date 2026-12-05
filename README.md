@@ -181,6 +181,13 @@ off-diagonal entries, and `local_diag_rflo` is an approximation again. `k` is th
 a dial between the regime where the diagonal trace is exact (`k = 1`) and the dense
 network (`k` at least the layer width).
 
+`--coactivation-reg BETA` takes the other route to sparse inputs. It keeps dense routing
+and adds, to the objective of every rule, `BETA` times a measure of how much of each MP
+layer's input is shared between components (0 when one component is active), on the steps
+before each trial's last scored step. The training log reports the measure per layer, and
+`--coactivation-reg 0` reports it without penalizing. See
+[docs/plasticity_settings.md](docs/plasticity_settings.md#co-activation-penalty-on-mp-layer-inputs---coactivation-reg).
+
 The default `--mp-weight-init-scale legacy` uses the original MP weight
 initialization. With `--mp-weight-init-scale active_fanin`, each MP layer
 multiplies its initial weights by `sqrt(input_width / active_inputs_per_row)`.
@@ -221,7 +228,7 @@ python scripts/training/train_mpn.py --net dmpn --task wh_mid --hidden 16 16 \
 | Local readout heads, `--head-lr-mult`, `--lr-schedule` | [docs/local_readout_heads.md](docs/local_readout_heads.md) |
 | `--input-mode` (`diag_mtrace`, `paired`) | [docs/input_modes.md](docs/input_modes.md) |
 | Input-trace derivation and limitations | [docs/input_modulation_trace.md](docs/input_modulation_trace.md) |
-| `--mp-type`, modulation bounds, `--optimizer`, `--weight-decay`, `--lam`, `--eta`, `--rflo-trace-rho`, `--residual-scale` | [docs/plasticity_settings.md](docs/plasticity_settings.md) |
+| `--mp-type`, modulation bounds, `--optimizer`, `--weight-decay`, `--coactivation-reg`, `--lam`, `--eta`, `--rflo-trace-rho`, `--residual-scale` | [docs/plasticity_settings.md](docs/plasticity_settings.md) |
 | Additive MPN equations and tests | [docs/additive_mpn.md](docs/additive_mpn.md) |
 | `--mp-input-norm rms`: equations, trace-gain measurements | [docs/mp_input_norm.md](docs/mp_input_norm.md) |
 | Analysis scripts in `notebooks/` and `scripts/analysis/` | [docs/analysis_scripts.md](docs/analysis_scripts.md) |

@@ -228,6 +228,42 @@ def masked_cross_entropy_loss_and_grad(output, labels, mask):
     return loss, grad_output
 
 
+# ─── Co-activation of an MP layer's input ─────────────────────────────────────
+# Diagonal RFLO drops the sensitivity of one synapse's memory to another synapse's
+# weight. Starting from none, a step creates it in proportion to x_j * x_k, the
+# product of two input components of that step. R below is that product, summed
+# over the pairs and normalized by the step's total activity:
+#
+#     R(x) = sum_{j != k} x_j^2 x_k^2 / (sum_j x_j^2 + eps)^2
+#
+# R = 0 exactly when at most one component is nonzero; 1 - 1/d when d components
+# are equal; 1 - R is at most the share of the activity in the largest component.
+# Without eps R would not change when x is scaled and its gradient would grow as
+# 1/|x|; eps bounds the gradient and makes R vanish smoothly at x = 0.
+# DeepMultiPlasticNet (coactivation_reg) adds its mean to the objective.
+COACTIVATION_EPS = 1e-6
+
+
+def coactivation(x, eps=COACTIVATION_EPS):
+    """R(x) along the last axis (see above). Differentiable; BPTT takes its gradient
+    by autograd."""
+    s2 = (x * x).sum(-1)
+    s4 = (x ** 4).sum(-1)
+    return (s2 * s2 - s4) / (s2 + eps) ** 2
+
+
+def coactivation_and_grad(x, eps=COACTIVATION_EPS):
+    """(R(x), dR/dx) in closed form, for the local rules, which run without autograd:
+        dR/dx_k = 4 x_k ((s2 - x_k^2)(s2 + eps) - (s2^2 - s4)) / (s2 + eps)^3
+    with s2 = sum_j x_j^2 and s4 = sum_j x_j^4."""
+    sq = x * x
+    s2 = sq.sum(-1, keepdim=True)
+    pairs = s2 * s2 - (sq * sq).sum(-1, keepdim=True)
+    denom = s2 + eps
+    grad = 4.0 * x * ((s2 - sq) * denom - pairs) / denom ** 3
+    return (pairs / denom ** 2).squeeze(-1), grad
+
+
 def mp_row_inputs(x):
     """One MP step as (batch, row, input), broadcasting shared inputs across rows."""
     return x.unsqueeze(1) if x.ndim == 2 else x
@@ -2065,8 +2101,38 @@ class DeepMultiPlasticNet(MultiPlasticNetBase):
                     "which is inter-module by construction.")
             if not math.isfinite(self.local_signal_alpha):
                 raise ValueError("local_signal_alpha must be finite")
+        # coactivation_reg: None (the default) leaves every path as it was. A number
+        # beta >= 0 measures the co-activation R (see coactivation above) of every MP
+        # layer's input and adds beta * mean R to the objective of every rule, the mean
+        # taken over the MP layers, the trials and the steps before each trial's last
+        # scored step (a write made at or after that step cannot reach the trial's
+        # loss). 0 measures without penalizing. The gradient passes return the per-layer
+        # mean as 'coactivation'; 'loss' stays the task loss.
+        #   bptt         differentiates the sum.
+        #   local rules  add beta * dR/dh[n] to the same-time signal at the boundary
+        #                h[n] the layer reads, from where it descends like the readout
+        #                error. The layer that produces h[n] is then credited through
+        #                its own eligibility, and the embedding through its input rule.
+        # The penalty needs the paths that carry that signal as it is: the
+        # exact_spatial pathway and the global learning signal. It is defined on the
+        # stream h[n], which is what a dense layer reads (the RMS norm rescales it,
+        # which changes R only through eps).
+        self.coactivation_reg = cfg.get('coactivation_reg', None)
+        if self.coactivation_reg is not None:
+            self.coactivation_reg = float(self.coactivation_reg)
+            if not math.isfinite(self.coactivation_reg) or self.coactivation_reg < 0:
+                raise ValueError("coactivation_reg must be finite and nonnegative")
+            if self.feedback_mode != 'exact_spatial' or self.learning_signal != 'global':
+                raise ValueError(
+                    "coactivation_reg requires feedback_mode='exact_spatial' and "
+                    "learning_signal='global'")
 
         super().__init__(cfg, cfg['n_neurons'][-2], output_matrix=self.output_matrix, verbose=verbose)
+
+        if self.coactivation_reg is not None and self.mp_input_routing != 'dense':
+            raise ValueError(
+                "coactivation_reg requires mp_input_routing='dense': a routed layer does "
+                f"not read the stream the penalty is defined on ('{self.mp_input_routing}')")
 
         # The diag_mtrace input rule keeps ONE modulation column per embedding row
         # (dM0[i,j]/dU[j,k]); under the RMS norm every embedding row enters every
@@ -2566,8 +2632,13 @@ class DeepMultiPlasticNet(MultiPlasticNetBase):
         return self._mp_input_backward(grad, context)
 
     def _same_time_boundary_signals(self, grad_output, phi_p, need_input_signal,
-                                    head_errors=None, norm=None):
+                                    head_errors=None, norm=None, boundary_extra=None):
         """Same-time layer-boundary learning signals using the frozen M_{t-1}.
+
+        boundary_extra[n] (n = 0..L-1, or None) is a signal that enters at the stream
+        h[n] itself, the co-activation penalty's dR/dh[n]. It is added to ell_h[n]
+        after the signal from above has arrived there, so it descends to the lower
+        boundaries by the same recursion. exact_spatial with the global signal only.
 
         norm holds per-layer (x_in, context) pairs. A backprojection through W_eff
         or B_inter lands at x_in. Apply the routing mask, then the RMS transpose
@@ -2658,6 +2729,8 @@ class DeepMultiPlasticNet(MultiPlasticNetBase):
                 # through (equal widths guaranteed by _residual_at[n]).
                 if self._residual_at[n]:
                     ell_h[n] = ell_h[n] + ell_h[n + 1]
+                if boundary_extra is not None:
+                    ell_h[n] = ell_h[n] + boundary_extra[n]
         if head_errors is not None:
             # Local head signals: e_n @ C_n lives at layer n's OUTPUT boundary h[n+1]
             # (same row-vector convention as grad_output @ W_output above). Replaces
@@ -2672,6 +2745,8 @@ class DeepMultiPlasticNet(MultiPlasticNetBase):
             # Embedding→layer-0 identity skip → add ell_h[1] through unscaled.
             if self._residual_at[0]:
                 ell_h[0] = ell_h[0] + ell_h[1]
+            if boundary_extra is not None:
+                ell_h[0] = ell_h[0] + boundary_extra[0]
 
         return ell_h
 
@@ -2824,13 +2899,27 @@ class DeepMultiPlasticNet(MultiPlasticNetBase):
                          None if b_name is None else getattr(self, b_name))
                 for n, (w_name, b_name) in enumerate(self._head_names)]
 
+    def _coactivation_steps(self, masks):
+        """Which steps of each trial the co-activation penalty covers: those before
+        the trial's last scored step (a step with a nonzero mask entry); none in a
+        trial that is never scored. Returns ((B, T) weights of 0 and 1, their sum)."""
+        B, T = masks.shape[:2]
+        scored = masks.reshape(B, T, -1).ne(0).any(-1)
+        steps = torch.arange(T, device=masks.device)
+        last = torch.where(scored, steps, steps.new_full((), -1)).amax(dim=1)
+        weights = (steps[None, :] < last[:, None]).to(masks.dtype)
+        return weights, weights.sum()
+
     def bptt_gradients(self, inputs, labels, masks,
                        loss_and_grad=masked_mse_loss_and_output_grad,
                        return_outputs=True):
         """Full BPTT via autograd through the unrolled deep forward + M-update.
         Trains every parameter (all MP layers + the input embedding) exactly, for
         any number of MP layers. Records a fwd/bwd wall-time split in
-        self._bptt_fwd_s / _bptt_bwd_s (CUDA-synced) for the timing readout."""
+        self._bptt_fwd_s / _bptt_bwd_s (CUDA-synced) for the timing readout.
+        With coactivation_reg set, the differentiated objective is the task loss
+        plus the penalty; 'loss' stays the task loss and 'coactivation' holds the
+        per-layer mean R."""
         B, T, _ = inputs.shape
         _cuda = self.W_output.is_cuda
         if _cuda:
@@ -2838,10 +2927,22 @@ class DeepMultiPlasticNet(MultiPlasticNetBase):
         _t0 = time.perf_counter()
         inputs = self._standardize_input(inputs)   # fixed norm (identity unless on)
         self.reset_state(B=B)
+        reg = self.coactivation_reg
+        if reg is not None:
+            L = len(self.mp_layers)
+            reg_weights, reg_count = self._coactivation_steps(masks)
+            reg_steps = reg_weights.any(dim=0).tolist()
+            reg_sums = [inputs.new_zeros(()) for _ in range(L)]
         outs = []
         for t in range(T):
-            out, _, _ = self.network_step(inputs[:, t, :], seq_idx=t)
+            out, streams, _ = self.network_step(inputs[:, t, :], seq_idx=t)
             outs.append(out)
+            if reg is not None and reg_steps[t]:
+                for n in range(L):
+                    # streams[n] is h[n], the input boundary of MP layer n. Measuring
+                    # alone (reg == 0) keeps the autograd graph as it was.
+                    h_n = streams[n] if reg > 0 else streams[n].detach()
+                    reg_sums[n] = reg_sums[n] + (reg_weights[:, t] * coactivation(h_n)).sum()
         outputs = torch.stack(outs, dim=1)
 
         # BPTT only needs the SCALAR loss (autograd supplies the param grads); the
@@ -2851,11 +2952,16 @@ class DeepMultiPlasticNet(MultiPlasticNetBase):
             loss = masked_mse_loss_only(outputs, labels, masks)
         else:
             loss, _ = loss_and_grad(outputs, labels, masks)
+        objective = loss
+        if reg is not None:
+            per_layer = torch.stack(reg_sums) / reg_count.clamp_min(1.0)
+            if reg > 0:
+                objective = loss + reg * per_layer.mean()
         params = self._trainable_params()
         if _cuda:
             torch.cuda.synchronize()
         _t1 = time.perf_counter()
-        grads = torch.autograd.grad(loss, list(params.values()))
+        grads = torch.autograd.grad(objective, list(params.values()))
         if _cuda:
             torch.cuda.synchronize()
         _t2 = time.perf_counter()
@@ -2865,6 +2971,8 @@ class DeepMultiPlasticNet(MultiPlasticNetBase):
         result = {k: g.detach() for k, g in zip(params, grads)}
         result['loss'] = loss.detach()
         result['outputs'] = outputs.detach() if return_outputs else None
+        if reg is not None:
+            result['coactivation'] = per_layer.detach()
         return result
 
     @torch.no_grad()
@@ -2924,7 +3032,9 @@ class DeepMultiPlasticNet(MultiPlasticNetBase):
           1. forward the whole stack with M_{t-1}                (_forward_local_stack)
           2. readout error grad_output
           3. every same-time boundary signal ell_h[.] with M_{t-1}
-             (_same_time_boundary_signals) BEFORE any M is advanced
+             (_same_time_boundary_signals) BEFORE any M is advanced; with
+             coactivation_reg, the penalty's gradient at each MP layer's input
+             boundary enters there
           4. each layer's local gradient from its own eligibility, credited by its
              OUTPUT-boundary signal ell_h[n+1]
           5. (fused into 4 for direct/diag) advance each layer's traces
@@ -3009,6 +3119,15 @@ class DeepMultiPlasticNet(MultiPlasticNetBase):
 
         grad_W = [torch.zeros_like(mp.W) for mp in layers]
         grad_b = [torch.zeros_like(mp.b) for mp in layers]
+
+        # Co-activation penalty (see __init__): which steps it covers, the weight of
+        # one (trial, layer, step) term of its mean, and the per-layer sums of R.
+        reg = self.coactivation_reg
+        if reg is not None:
+            reg_weights, reg_count = self._coactivation_steps(masks)
+            reg_steps = reg_weights.any(dim=0).tolist()
+            reg_scale = reg / (L * reg_count.clamp_min(1.0))
+            reg_sums = torch.zeros(L, dtype=dt, device=dev)
 
         # Cross-layer depth-1 temporal correction (see _cross_layer_correction). Only
         # active with cross_layer_steps>0 AND more than one MP layer (a single layer has
@@ -3121,6 +3240,19 @@ class DeepMultiPlasticNet(MultiPlasticNetBase):
 
             um = None if um_T is None else um_T[t]
 
+            # 2c. Co-activation of each MP layer's input h[n] at this step, and the
+            #     penalty's gradient at that boundary.
+            boundary_extra = None
+            if reg is not None and reg_steps[t]:
+                w_t = reg_weights[:, t]
+                boundary_extra = []
+                for n in range(L):
+                    R_n, dR_n = coactivation_and_grad(h[n])
+                    reg_sums[n] += (w_t * R_n).sum()
+                    boundary_extra.append((reg_scale * w_t)[:, None] * dR_n)
+                if reg == 0:
+                    boundary_extra = None    # measured only
+
             # 3. All same-time boundary signals, using the still-frozen M_{t-1}.
             #    ell_h[n+1] credits MP layer n. Direct input gradients use ell_h[0];
             #    diag_mtrace instead credits its first-layer eligibility with ell_h[1].
@@ -3128,7 +3260,8 @@ class DeepMultiPlasticNet(MultiPlasticNetBase):
             #    augment (mixed) the non-top boundary signals.
             ell_h = self._same_time_boundary_signals(grad_output, phi_p,
                                                       need_input_signal=embed and not input_mtrace,
-                                                      head_errors=head_errors, norm=norm)
+                                                      head_errors=head_errors, norm=norm,
+                                                      boundary_extra=boundary_extra)
 
             # 4. Input gradients consume M_{t-1}; the new trace is finalized only
             #    after the first MP layer's write. The ordinary branch is unchanged.
@@ -3142,6 +3275,12 @@ class DeepMultiPlasticNet(MultiPlasticNetBase):
                     phi_p[0], ell_h[1], *eta_lam[0],
                     winners=norm[0][1].winners if norm[0][1] is not None else None)
                 grad_input += grad_t
+                if boundary_extra is not None:
+                    # ell_h[1] carried the penalty on the layers above through the
+                    # trace. The penalty on h[0], the embedding's own output, acts on
+                    # the embedding at this step alone.
+                    grad_input += torch.einsum(
+                        'bj,bk->jk', boundary_extra[0] * self.act_fn_p(embed_pre), features)
             elif embed:
                 ga_seq[t] = ell_h[0] * self.act_fn_p(embed_pre)
                 if need_W_in:
@@ -3256,6 +3395,8 @@ class DeepMultiPlasticNet(MultiPlasticNetBase):
                 result[k] = all_grads[k]
         result['loss'] = loss.detach()
         result['outputs'] = outputs.detach() if return_outputs and outputs is not None else None
+        if reg is not None:
+            result['coactivation'] = reg_sums / reg_count.clamp_min(1.0)
         if n_heads:
             # Per-head task losses (same objective as the main readout, on that
             # head's prediction) and, when requested, the head prediction sequences.

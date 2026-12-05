@@ -494,7 +494,7 @@ def plot_performance(context):
                 if keep_outputs:
                     batch_outputs[rule] = out_t.cpu().numpy()
                 # Match training's cost mask and mean over all B*T*n_output elements.
-                # This is the prediction loss, without weight regularization.
+                # This is the prediction loss, without any regularization term.
                 mse_losses[rule] = float(masked_mse_loss_only(out_t, lab_d, msk_d))
                 inp_d = batch_inputs.to(ACC_DEVICE)
                 for mode in ACC_MODES:

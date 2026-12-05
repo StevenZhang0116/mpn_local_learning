@@ -34,7 +34,8 @@ library's angle accuracy (train isvalid=False, valid isvalid=True).
 Default hyperparameters (hidden=200, lr=1e-3, batch=128, clip=10, Adam,
 ReduceLROnPlateau, tanh) follow one_task.py of the upstream MultiTaskMPN repository;
 that file is not part of this one, and the `# one_task.py:` comments below refer to it. Modulation bounds default to [-1, 1]; L2 weight
-regularization is disabled by default. Logged losses remain task losses.
+regularization is disabled by default, and so is the co-activation penalty on the MP
+layers' inputs (--coactivation-reg). Logged losses remain task losses.
 Shared machinery lives in train_common.py.
 
 A local update is LEARNING SIGNAL x ELIGIBILITY, and the three CLI axes are kept
@@ -265,6 +266,13 @@ CROSS_LAYER_STEPS = 0
 # no head, so local_readout then coincides with global. --learning-signal on CLI.
 LEARNING_SIGNAL = "global"
 LOCAL_SIGNAL_ALPHA = 1.0       # weight of the local signal under 'mixed' (--local-signal-alpha)
+# Co-activation penalty on what each MP layer reads (dmpn, dense routing; see
+# mpn.coactivation and DeepMultiPlasticNet coactivation_reg). None = off, nothing is
+# computed. A number beta >= 0 measures R of every MP layer's input, logs its
+# per-layer mean at each record and adds beta * mean R to the objective of every
+# rule; 0 measures without penalizing. The steps covered are those before each
+# trial's last scored step. Logged losses stay task losses. --coactivation-reg on CLI.
+COACTIVATION_REG = None
 
 # ─── Unified signal modes: the CLI's single axis for "which signal each MP layer
 # learns from". The model keeps TWO orthogonal fields (feedback_mode = how a global
@@ -378,7 +386,8 @@ def _mp_residual():
 
 def build_params():
     """(task, train, net) param dicts for the chosen network on one task, in the
-    optional modulation bounds and L2 weight regularization configuration.
+    optional modulation bounds, L2 weight regularization and co-activation penalty
+    configuration.
     NET_TYPE selects 'dmpn' (trainable input embedding + MP layer, RNN-comparable)
     or 'mpn1' (single MP layer, no embedding). N_HIDDEN may be a single width (one
     MP layer) or a list of widths (a deep MP stack: in→h1→h2→...→out)."""
@@ -491,6 +500,8 @@ def build_params():
     if MP_CHAINS:
         # Recorded only when on, so a run without the flag keeps its net_params as they were.
         net_params["mp_chains"] = True
+    if COACTIVATION_REG is not None:
+        net_params["coactivation_reg"] = COACTIVATION_REG   # likewise only when given
     if LAM is not None:
         # The core prioritizes m_time_scale over lam_clamp, so keep only the
         # explicit decay when requested; its time constant is derived from dt.
@@ -618,6 +629,7 @@ def _cfg():
         mp_input_routing=MP_INPUT_ROUTING,
         mp_weight_init_scale=MP_WEIGHT_INIT_SCALE,
         mp_chains=MP_CHAINS,
+        coactivation_reg=COACTIVATION_REG,
         mp_input_norm=MP_INPUT_NORM, mp_input_norm_eps=MP_INPUT_NORM_EPS,
         mp_input_norm_skip_first=MP_INPUT_NORM_SKIP_FIRST,
         mp_residual=_mp_residual(), residual_scale=RESIDUAL_SCALE,
@@ -748,6 +760,14 @@ def parse_arguments(argv=None):
                         "differentiation rather than forward traces. Requires --net dmpn, "
                         "--no-residual, --mp-input-norm none, the exact_spatial signal, "
                         "--cross-layer-steps 0 and no --rflo-trace-rho. Default: %(default)s.")
+    g.add_argument("--coactivation-reg", type=float, default=COACTIVATION_REG, metavar="BETA",
+                   help="co-activation penalty on what each MP layer reads: add BETA times the "
+                        "mean of R(x) = sum_{j!=k} x_j^2 x_k^2 / (sum_j x_j^2)^2 to the objective "
+                        "of every rule, over the MP layers, the trials and the steps before each "
+                        "trial's last scored step. R is 0 when one input component is active and "
+                        "1 - 1/d when d are equal. Each record logs the per-layer mean; 0 logs it "
+                        "without penalizing. Logged losses stay task losses. Requires --net dmpn, "
+                        "--mp-input-routing dense and the exact_spatial signal. Default: off.")
     g.add_argument("--mp-input-norm", choices=["none", "rms"], default=MP_INPUT_NORM,
                    help="per-step RMS normalization of every MP layer's presynaptic input "
                         "(x_hat = x / sqrt(mean(x^2) + eps), so ||x_hat||^2 equals the fan-in "
@@ -1027,6 +1047,16 @@ def validate_config(p, args):
             rflo_trace_rho=args.rflo_trace_rho)
         if missing:
             p.error("--mp-chains requires " + ", ".join(missing))
+    if args.coactivation_reg is not None:
+        if not np.isfinite(args.coactivation_reg) or args.coactivation_reg < 0:
+            p.error("--coactivation-reg must be finite and nonnegative")
+        missing = [needed for met, needed in (
+            (args.net == "dmpn", "--net dmpn"),
+            (args.mp_input_routing == "dense", "--mp-input-routing dense"),
+            (args.feedback == "exact_spatial" and not local_signal,
+             "--learning-signal exact_spatial")) if not met]
+        if missing:
+            p.error("--coactivation-reg requires " + ", ".join(missing))
     if (args.mp_input_norm != 'none' and not args.mp_input_norm_skip_first
             and args.input_mode in ('diag_mtrace', 'paired')):
         p.error(f"--mp-input-norm {args.mp_input_norm} is not supported with --input-mode "
@@ -1104,7 +1134,7 @@ def main():
     global LR, HEAD_LR_MULT, LR_SCHEDULE, LR_PATIENCE, LR_FACTOR, OPTIMIZER, REG_LAMBDA
     global RESIDUAL_SCALE
     global ACTIVATION, MP_INPUT_ROUTING, MP_INPUT_NORM, MP_INPUT_NORM_EPS, MP_INPUT_NORM_SKIP_FIRST
-    global MP_WEIGHT_INIT_SCALE, MP_CHAINS
+    global MP_WEIGHT_INIT_SCALE, MP_CHAINS, COACTIVATION_REG
     args = _parse_args()
     DFA_PRESET = args.dfa
     NET_TYPE = args.net
@@ -1143,6 +1173,7 @@ def main():
     MP_INPUT_ROUTING = args.mp_input_routing
     MP_WEIGHT_INIT_SCALE = args.mp_weight_init_scale
     MP_CHAINS = args.mp_chains
+    COACTIVATION_REG = args.coactivation_reg
     MP_INPUT_NORM = args.mp_input_norm
     MP_INPUT_NORM_EPS = args.mp_input_norm_eps
     MP_INPUT_NORM_SKIP_FIRST = args.mp_input_norm_skip_first

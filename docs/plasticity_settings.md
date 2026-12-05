@@ -1,7 +1,8 @@
 # Plasticity and architecture settings
 
-Forward-dynamics options of `scripts/training/train_mpn.py`. Each one changes the network
-that every rule trains, so paired comparisons must share it. The per-step RMS
+Forward-dynamics and objective options of `scripts/training/train_mpn.py`. Each one changes
+the network that every rule trains, or what it is trained on, so paired comparisons must
+share it. The per-step RMS
 normalization of MP-layer inputs has its own page: [mp_input_norm.md](mp_input_norm.md).
 
 ## Additive and multiplicative MPNs (`--mp-type`)
@@ -41,7 +42,8 @@ Configuration JSON and checkpoints save the choice as `net_params.ml_params.mp_t
 ## Modulation bounds and regularization
 
 `train_mpn.py` defaults to hard modulation bounds `[-1, 1]` and no regularization:
-`MODULATION_MODE="hard"`, `MODULATION_BOUND=1.0`, and `REG_LAMBDA=0.0`.
+`MODULATION_MODE="hard"`, `MODULATION_BOUND=1.0`, `REG_LAMBDA=0.0` and
+`COACTIVATION_REG=None`.
 Use `--modulation-mode none` for unbounded writes,
 `--modulation-mode hard --modulation-bound 1` for hard clipping, or
 `--modulation-mode scaled_tanh --modulation-bound 1` for smooth `B*tanh(S/B)`
@@ -51,7 +53,8 @@ Local traces and cross-layer corrections include the selected write derivative
 and frozen-state mask.
 
 `--weight-decay 1e-4` (the module constant `REG_LAMBDA`) regularizes the trainable
-weight matrices; biases and activities are never regularized. `--optimizer` chooses
+weight matrices; biases are never regularized, and activities only by
+`--coactivation-reg` (below). `--optimizer` chooses
 how the coefficient is applied:
 
 | `--optimizer` | Weight decay | Default coefficient |
@@ -63,11 +66,83 @@ With a coefficient of 0 the two make the same update, so `--optimizer adamw
 --weight-decay 0` repeats an `adam` run. The choice applies to every learning rule.
 Under AdamW the decay uses each parameter group's current learning rate: auxiliary
 heads decay at `--head-lr-mult` times the base rate, and the plateau schedule lowers
-the decay together with the rate. Decay is applied after task-gradient
-clipping; logged losses, scheduling, and alignment remain task-only. The config
+the decay together with the rate. Decay is applied after gradient clipping and
+does not enter the logged losses, the schedule or the alignment columns. The config
 JSON and checkpoints store modulation bounds/activation/scale in
-`net_params.ml_params`, regularization in `train_params.reg_lambda` and the
-optimizer in `optimizer`.
+`net_params.ml_params`, the weight-decay coefficient in `train_params.reg_lambda` and
+the optimizer in `optimizer`.
+
+## Co-activation penalty on MP-layer inputs (`--coactivation-reg`)
+
+Diagonal RFLO keeps, for each synapse, the sensitivity of its own memory to its own
+weight. It drops the sensitivity of one synapse's memory to another synapse's weight.
+Starting from none, a step creates such a cross term in proportion to `x_j * x_k`, the
+product of two components of the layer's input at that step. With one nonzero component
+per step none is created, and the diagonal trace equals the row-local one; the top-1
+routings enforce that (see the README). `--coactivation-reg BETA` keeps
+`--mp-input-routing dense` and penalizes the product instead:
+
+```text
+R(x) = sum_{j != k} x_j^2 x_k^2 / (sum_j x_j^2 + eps)^2        eps = 1e-6
+```
+
+- `R = 0` exactly when at most one component is nonzero, and `1 - 1/d` when `d`
+  components are equal. `1 - R` is at most the largest component's share of
+  `sum_j x_j^2` (up to `eps`): `R <= 0.05` means at least 95 % of it sits in one
+  component.
+- `R` does not change when `x` is scaled, as long as `sum_j x_j^2` is far above `eps`,
+  so shrinking all activity does not lower it. `eps` bounds the gradient and makes `R`
+  vanish smoothly at `x = 0`, a blank step.
+
+The objective of every rule becomes `task loss + BETA * mean R`. `x` is the stream an MP
+layer reads: the embedding's output for the first MP layer, the previous layer's output
+stream for the others. The readout's input is not included. The mean runs over the MP
+layers, the trials and the steps **before each trial's last scored step**. A write made
+at that step or later cannot reach the trial's loss, so those steps are left free: on
+`twohop` the query step is not penalized. A trial that is never scored contributes no
+step.
+
+| Rule | How it receives the penalty |
+|---|---|
+| `bptt` | autograd of the sum |
+| local rules, MP layers | `BETA * dR/dh[n]` is added to the same-time learning signal at the boundary `h[n]`, after the signal from above has arrived there, and descends to the lower boundaries with it. Each layer's eligibility (row-local, diagonal or direct) multiplies the total |
+| local rules, embedding | `match` / `three_factor`: through the signal at `h[0]`. `diag_mtrace`: the penalty on the layers above arrives through the first MP layer's trace, and the penalty on the embedding's own output is added at its own step. `exact`: the BPTT gradient of the penalized objective |
+
+The local rules therefore treat the penalty as they treat the readout error: exactly along
+same-time paths, and without the delayed credit through the memories of the layers above.
+`tests/test_coactivation_reg.py` checks that the local gradient of the penalized objective
+equals BPTT's where it does for the task loss alone: with `eta = 0` (all three rules, every
+parameter), for the row-local rule below layers without plasticity, for the top layer, and
+at two steps under `--cross-layer-steps 1`.
+
+- `--coactivation-reg 0` measures `R` and logs it without penalizing. It is the control
+  for a penalized run: its gradients are those of a run without the option.
+- Each record prints `coactivation  L0=...  L1=...` under the rule's row: the mean `R` of
+  each MP layer's input on that training batch, at the weights the update started from.
+  The `.npz` holds the curves as `runs__<rule>__coactivation_L<n>`, with `mean__` and
+  `std__`.
+- Logged losses and the plateau schedule stay on the task loss. Gradient clipping and the
+  BPTT-alignment columns use the gradient of the penalized objective, for the local rule
+  and for its BPTT reference alike.
+- It requires `--net dmpn`, `--mp-input-routing dense` and the `exact_spatial` signal, so
+  it is not available with `--mp-chains`. `--mp-input-norm rms` is allowed: the penalty is
+  taken on the stream before the normalization, which only rescales it.
+- The value is saved as `coactivation_reg` in `net_params` (config JSON and checkpoints),
+  at the top level of the config JSON and in the `.npz`. Without the option none of them
+  has the key and nothing is computed.
+
+```bash
+python scripts/training/train_mpn.py --task twohop_K4_d15 --hidden 128 128 --no-residual \
+  --eta 0.3 --lam 0.99 --mp-input-routing dense --input-mode match \
+  --rules bptt local_direct local_diag_rflo \
+  --lr-schedule constant --steps 15000 --runs 1 --seed 0 --coactivation-reg 1
+```
+
+Repeat the command with `--coactivation-reg 0` for the control. The penalty lowers what
+it measures: in a 400-step check of this command at `--hidden 32 32`, `R` of the second MP
+layer's input went from 0.94 to between 0.005 and 0.014 under the three rules, and of the
+first from 0.92 to between 0.25 and 0.34. Its effect on accuracy, and on the gap between
+`local_diag_rflo` and `local_exact_rowlocal`, has not been measured.
 
 ## Modulation decay (`--lam`)
 
