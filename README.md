@@ -88,7 +88,10 @@ embedding and the MP layers (`tanh` by default; `relu`, `softplus`, `sigmoid`,
 `linear`). Every rule in a command starts from the same
 initialization and sees the same data. One invocation writes one run ID,
 `<model>_<task>_<YYYYMMDD_HHMMSS>_<hash>`, shared by `figure/`, `checkpoints/` and
-`log/`; `python scripts/training/train_mpn.py --help` lists every flag.
+`log/`; `python scripts/training/train_mpn.py --help` lists every flag. The weights
+and the curve arrays are written when a run ends; `--save-every N` also writes them
+every `N` steps, so that a run stopped early keeps them (see
+[docs/training_and_outputs.md](docs/training_and_outputs.md)).
 
 ### Sparse MP-layer inputs
 

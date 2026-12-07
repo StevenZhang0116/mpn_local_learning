@@ -22,6 +22,7 @@ import gc
 import json
 import os
 import time
+import warnings
 from dataclasses import dataclass
 from typing import Callable, Optional
 
@@ -195,6 +196,10 @@ class RunConfig:
     row_gain_balance: Optional[float] = None
     row_gain_lr: Optional[float] = None
     row_gain_signal: Optional[str] = None
+    # Besides the saves that end a run, write the networks and the curves after every
+    # this many training steps (MPN: --save-every), so that a run stopped early keeps
+    # them: see run_seed and run_experiment. 0 = off. Changes nothing in the training.
+    save_every: int = 0
 
 
 ROW_GAIN_FIELDS = ("row_gain_reg", "row_gain_balance", "row_gain_lr", "row_gain_signal")
@@ -581,7 +586,7 @@ def eval_outputs_chunked(cfg, net, v_inputs, chunk):
     return torch.cat(outs, dim=0)
 
 
-def run_seed(cfg, seed, record_steps):
+def run_seed(cfg, seed, record_steps, on_save=None):
     """Train all cfg.rules_to_run in lockstep for one seed: identical init
     (deepcopy of one base net), identical per-step data, identical held-out
     validation set. Returns (curves, align_curves):
@@ -591,7 +596,10 @@ def run_seed(cfg, seed, record_steps):
                                     between this (non-bptt) rule's gradient and the
                                     exact BPTT gradient for weight `key` ({} if the
                                     alignment diagnostic is off / no non-bptt rules).
-    Saves each trained net if cfg.save_nets."""
+    Saves each trained net if cfg.save_nets. With cfg.save_every = N the nets are also
+    saved after every N-th step (step N, 2N, ..., to the same files), and on_save(curves,
+    align_curves, steps_done) is then called with the curves recorded so far;
+    run_experiment passes the function that writes them to the .npz."""
     np.random.seed(seed)
     torch.manual_seed(seed)
 
@@ -716,6 +724,61 @@ def run_seed(cfg, seed, record_steps):
     t_bwd = {r: 0.0 for r in cfg.rules_to_run}
     t_opt = {r: 0.0 for r in cfg.rules_to_run}
     n_accum = 0                                    # steps since last record
+
+    # Save each network (per rule) so it can be reloaded later. Stores
+    # state_dict + net_params (as in MultiTaskMPN's one_task.py) plus rule/seed metadata. Also
+    # stores the (initialized) task_params/train_params so a downstream viewer can
+    # draw held-out trials from the checkpoint ALONE — no need to re-run
+    # build_params() with a matching config (see notebooks/visualize_trained_networks.py).
+    # ruleset is duplicated at top level for convenient labeling. steps_done is the number
+    # of training steps the saved weights have taken: cfg.n_datasets in the file that ends
+    # a run, fewer in one written during it (cfg.save_every). Each file is written under a
+    # temporary name and then renamed, so a run stopped while saving keeps the file it had.
+    def save_networks(steps_done, announce=True):
+        for rule in cfg.rules_to_run:
+            path = ckpt_path(cfg, rule, seed)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            torch.save({
+                "run_id": cfg.run_id,
+                "state_dict": nets[rule].state_dict(),
+                "net_params": {**net_params, "learning_rule": rule},
+                "task_params": task_params,
+                "train_params": train_params,
+                "ruleset": cfg.ruleset,
+                "learning_rule": rule,
+                "feedback_mode": cfg.feedback_mode,
+                "dfa_preset": cfg.dfa_preset,
+                "uses_dfa": uses_dfa(
+                    getattr(nets[rule], "feedback_mode", cfg.feedback_mode), rule,
+                    getattr(nets[rule], "input_mode", cfg.input_mode),
+                    getattr(nets[rule], "_has_trainable_embed", lambda: False)()),
+                "input_normalize": cfg.input_normalize,
+                "activation": getattr(cfg, "activation", "tanh"),
+                "mp_input_routing": getattr(cfg, "mp_input_routing", "dense"),
+                "mp_input_norm": getattr(cfg, "mp_input_norm", "none"),
+                "mp_input_norm_skip_first": getattr(cfg, "mp_input_norm_skip_first", False),
+                "mp_residual": cfg.mp_residual,
+                "residual_scale": getattr(cfg, "residual_scale", 1.0),
+                "input_mode": cfg.input_mode,
+                "resolved_input_mode": getattr(nets[rule], 'resolved_input_mode', None),
+                "resolved_local_bias_modes": getattr(nets[rule], 'resolved_local_bias_modes', None),
+                "learning_signal": getattr(nets[rule], 'learning_signal', cfg.learning_signal),
+                "signal_mode": getattr(cfg, "signal_mode", ""),
+                "effective_config": effective_rule_summary(cfg, nets[rule], rule),
+                "head_lr_mult": cfg.head_lr_mult,
+                "lr_schedule": cfg.lr_schedule,
+                "lr_patience": getattr(cfg, "lr_patience", 30),
+                "lr_factor": getattr(cfg, "lr_factor", 0.95),
+                "optimizer": optimizer,
+                "learning_rates": learning_rate_snapshot(nets[rule], optims[rule][1]),
+                "seed": seed,
+                "steps_done": steps_done,
+            }, f"{path}.tmp")
+            os.replace(f"{path}.tmp", path)
+            if announce:
+                print(f"  saved network: {path}")
+
+    save_every = int(getattr(cfg, "save_every", 0) or 0)
 
     for step in range(cfg.n_datasets):
         # One batch, generated once and fed identically to every rule.
@@ -907,52 +970,23 @@ def run_seed(cfg, seed, record_steps):
             t_opt = {r: 0.0 for r in cfg.rules_to_run}
             n_accum = 0
 
-    # Save each trained network (per rule) so it can be reloaded later. Stores
-    # state_dict + net_params (as in MultiTaskMPN's one_task.py) plus rule/seed metadata. Also
-    # stores the (initialized) task_params/train_params so a downstream viewer can
-    # draw held-out trials from the checkpoint ALONE — no need to re-run
-    # build_params() with a matching config (see notebooks/visualize_trained_networks.py).
-    # ruleset is duplicated at top level for convenient labeling.
+        # cfg.save_every: the networks as they are now and the curves so far, so that a run
+        # stopped early keeps both. It comes after this step's record when the step has
+        # one, so with N a multiple of the record interval the saved weights are the ones
+        # the last record scored. The last step is left to the saves that end the run.
+        if save_every and step and step % save_every == 0 and step != cfg.n_datasets - 1:
+            saved = []
+            if cfg.save_nets and cfg.ckpt_prefix:
+                save_networks(step + 1, announce=False)
+                saved.append("networks")
+            if on_save is not None:
+                on_save(curves, align_curves, step + 1)
+                saved.append("curves")
+            if saved:
+                print(f"    {'':>6}  saved at step {step}: {' and '.join(saved)}")
+
     if cfg.save_nets and cfg.ckpt_prefix:
-        for rule in cfg.rules_to_run:
-            path = ckpt_path(cfg, rule, seed)
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            torch.save({
-                "run_id": cfg.run_id,
-                "state_dict": nets[rule].state_dict(),
-                "net_params": {**net_params, "learning_rule": rule},
-                "task_params": task_params,
-                "train_params": train_params,
-                "ruleset": cfg.ruleset,
-                "learning_rule": rule,
-                "feedback_mode": cfg.feedback_mode,
-                "dfa_preset": cfg.dfa_preset,
-                "uses_dfa": uses_dfa(
-                    getattr(nets[rule], "feedback_mode", cfg.feedback_mode), rule,
-                    getattr(nets[rule], "input_mode", cfg.input_mode),
-                    getattr(nets[rule], "_has_trainable_embed", lambda: False)()),
-                "input_normalize": cfg.input_normalize,
-                "activation": getattr(cfg, "activation", "tanh"),
-                "mp_input_routing": getattr(cfg, "mp_input_routing", "dense"),
-                "mp_input_norm": getattr(cfg, "mp_input_norm", "none"),
-                "mp_input_norm_skip_first": getattr(cfg, "mp_input_norm_skip_first", False),
-                "mp_residual": cfg.mp_residual,
-                "residual_scale": getattr(cfg, "residual_scale", 1.0),
-                "input_mode": cfg.input_mode,
-                "resolved_input_mode": getattr(nets[rule], 'resolved_input_mode', None),
-                "resolved_local_bias_modes": getattr(nets[rule], 'resolved_local_bias_modes', None),
-                "learning_signal": getattr(nets[rule], 'learning_signal', cfg.learning_signal),
-                "signal_mode": getattr(cfg, "signal_mode", ""),
-                "effective_config": effective_rule_summary(cfg, nets[rule], rule),
-                "head_lr_mult": cfg.head_lr_mult,
-                "lr_schedule": cfg.lr_schedule,
-                "lr_patience": getattr(cfg, "lr_patience", 30),
-                "lr_factor": getattr(cfg, "lr_factor", 0.95),
-                "optimizer": optimizer,
-                "learning_rates": learning_rate_snapshot(nets[rule], optims[rule][1]),
-                "seed": seed,
-            }, path)
-            print(f"  saved network: {path}")
+        save_networks(cfg.n_datasets)
 
     del nets, optims, base
     gc.collect()
@@ -1044,7 +1078,8 @@ def plot_alignment(cfg, record_steps, align_agg, align_keys, save_to):
 
 
 def save_plot_data(cfg, record_steps, runs, agg, path=None,
-                   align_runs=None, align_agg=None, reference=None):
+                   align_runs=None, align_agg=None, reference=None,
+                   steps_done=None, announce=True):
     """Save the arrays behind the figure to an .npz so it can be replotted later
     without retraining. Stores per-seed curves (runs), aggregated mean/std (agg),
     the x-axis (record_steps), and run metadata. When align_runs/align_agg are given
@@ -1054,11 +1089,19 @@ def save_plot_data(cfg, record_steps, runs, agg, path=None,
       align_keys                  the ordered weight-key list (for replotting)
     A non-empty `reference` (see held_out_reference) is stored as reference_names,
     reference_accuracy and reference_loss, one entry per reference predictor.
+    steps_done holds, per seed, the number of training steps taken (None: every seed is
+    finished). It is stored with `complete`, which is False only in a file written during
+    a run (cfg.save_every; see partial_runs): there the curves are nan at the records
+    not made yet. The file is written under a temporary name and then renamed, so a run
+    stopped while saving keeps the file it had.
     Use replot_from_npz() to reload."""
     path = path or data_path(cfg)
     os.makedirs(os.path.dirname(path), exist_ok=True)
+    steps_done = [cfg.n_datasets] * cfg.n_runs if steps_done is None else list(steps_done)
     out = {
         "record_steps": np.asarray(record_steps),
+        "steps_done": np.asarray(steps_done),
+        "complete": all(done == cfg.n_datasets for done in steps_done),
         "rules": np.asarray(cfg.rules_to_run),
         "seeds": np.asarray([cfg.seed + k for k in range(cfg.n_runs)]),
         # scalar/string config for provenance + title reconstruction
@@ -1114,8 +1157,11 @@ def save_plot_data(cfg, record_steps, runs, agg, path=None,
         for field in ("accuracy", "loss"):
             out[f"reference_{field}"] = np.asarray(
                 [scores[field] for scores in reference.values()], dtype=float)
-    np.savez(path, **out)
-    print(f"Saved plot data: {path}")
+    with open(f"{path}.tmp", "wb") as handle:
+        np.savez(handle, **out)
+    os.replace(f"{path}.tmp", path)
+    if announce:
+        print(f"Saved plot data: {path}")
 
 
 def _json_safe(x):
@@ -1173,6 +1219,7 @@ def save_config(cfg, path=None):
             "lr_patience": getattr(cfg, "lr_patience", 30), "lr_factor": getattr(cfg, "lr_factor", 0.95),
             "optimizer": getattr(cfg, "optimizer", "adam"),
             "grad_clip": cfg.grad_clip, "log_every": cfg.log_every,
+            "save_every": getattr(cfg, "save_every", 0),
             "device": str(cfg.device), "dtype": str(cfg.dtype),
             "metric": cfg.metric, "acc_label": cfg.acc_label,
             # network / learning-rule setup
@@ -1247,7 +1294,11 @@ def replot_from_npz(cfg, npz_path, save_to=None):
     if "mp_residual" in d.files and bool(d["mp_residual"]):
         scale = float(d["residual_scale"]) if "residual_scale" in d.files else 1.0
         residual_note = f", residual scale={scale:g}"
-    suffix = f"(mean ± std over {int(d['n_runs'])} runs, {arch_note}{residual_note})"
+    progress_note = ""
+    if "complete" in d.files and not bool(d["complete"]):
+        progress_note = (", unfinished: " + "/".join(str(int(done)) for done in d["steps_done"])
+                         + f" of {int(d['n_datasets'])} steps")
+    suffix = f"(mean ± std over {int(d['n_runs'])} runs, {arch_note}{residual_note}{progress_note})"
     # Prefer the title / metric / label saved with the data; fall back to cfg.
     cfg_for_plot = copy.copy(cfg)
     if "title" in d.files:
@@ -1280,9 +1331,38 @@ def held_out_reference(cfg):
     return task.reference(task_params, train_params)
 
 
+def aggregate_runs(runs):
+    """{rule: {name: {'mean', 'std'}}} across seeds, nan ignored, of
+    {rule: {name: (n_runs, n_points) curves}}."""
+    agg = {}
+    for rule, per_name in runs.items():
+        agg[rule] = {}
+        for name, seed_series in per_name.items():
+            arr = np.asarray(seed_series, dtype=float)      # (n_runs, n_points)
+            agg[rule][name] = {"mean": np.nanmean(arr, axis=0), "std": np.nanstd(arr, axis=0)}
+    return agg
+
+
+def partial_runs(finished, current, n_runs, n_points):
+    """The curves of an experiment that is still running, in the shape the finished one
+    has: {rule: {name: (n_runs, n_points) array}} from the finished seeds' curves
+    (`finished`, {rule: {name: [curve per seed]}}) and the records the current seed has
+    made so far (`current`, {rule: {name: curve}}). Every record not made yet is nan."""
+    out = {}
+    for rule, per_name in current.items():
+        out[rule] = {}
+        for name, series in per_name.items():
+            rows = np.full((n_runs, n_points), np.nan)
+            for row, curve in enumerate([*finished.get(rule, {}).get(name, []), series]):
+                rows[row, :len(curve)] = curve
+            out[rule][name] = rows
+    return out
+
+
 def run_experiment(cfg):
     """Full experiment: train every rule in lockstep across cfg.n_runs seeds,
-    aggregate mean/std, save plot data, render the figure, print a summary."""
+    aggregate mean/std, save plot data, render the figure, print a summary. With
+    cfg.save_every the plot data is also written during the run (see save_progress)."""
     print(f"Run: {run_stem(cfg)}")
     # Keep setup available even if training stops before every seed finishes.
     if cfg.run_id:
@@ -1328,9 +1408,38 @@ def run_experiment(cfg):
     runs = {r: {} for r in cfg.rules_to_run}
     align_runs = {}
     seeds = [cfg.seed + k for k in range(cfg.n_runs)]
+
+    save_every = int(getattr(cfg, "save_every", 0) or 0)
+    if save_every:
+        nets_dir = os.path.join(cfg.ckpt_dir, cfg.run_id) if cfg.run_id else cfg.ckpt_dir
+        kept = ([f"networks in {nets_dir}"] if cfg.save_nets and cfg.ckpt_prefix else []) + [
+            f"curves in {data_path(cfg)}"]
+        print(f"Saved every {save_every} steps and at the end: {', '.join(kept)}\n")
+
+    def save_progress(curves, align_curves, steps_done):
+        """The plot data as it stands while a seed is training: the finished seeds whole,
+        this seed up to its last record, nan from there on. Same file and same arrays as
+        the plot data that ends the run, with `complete` False."""
+        so_far = partial_runs(runs, curves, cfg.n_runs, len(record_steps))
+        align_so_far = partial_runs(align_runs, align_curves, cfg.n_runs, len(record_steps))
+        with warnings.catch_warnings():     # a record no seed has made yet: mean of nothing
+            warnings.simplefilter("ignore", category=RuntimeWarning)
+            agg_so_far, align_agg_so_far = aggregate_runs(so_far), aggregate_runs(align_so_far)
+        n_finished = len(runs[cfg.rules_to_run[0]].get("train", []))
+        save_plot_data(
+            cfg, record_steps, so_far, agg_so_far, align_runs=align_so_far,
+            align_agg=align_agg_so_far, reference=reference, announce=False,
+            steps_done=[cfg.n_datasets] * n_finished + [steps_done]
+                       + [0] * (cfg.n_runs - n_finished - 1))
+
     for run_idx, seed in enumerate(seeds):
         print(f"── Run {run_idx + 1}/{cfg.n_runs}  (seed {seed}) ──")
-        curves, align_curves = run_seed(cfg, seed, record_steps)
+        if save_every:
+            curves, align_curves = run_seed(cfg, seed, record_steps, on_save=save_progress)
+            if run_idx < cfg.n_runs - 1:        # a finished seed is kept whole at once
+                save_progress(curves, align_curves, cfg.n_datasets)
+        else:
+            curves, align_curves = run_seed(cfg, seed, record_steps)
         for r in cfg.rules_to_run:
             for split, series in curves[r].items():
                 runs[r].setdefault(split, []).append(series)
@@ -1339,23 +1448,10 @@ def run_experiment(cfg):
             for k, series in per_key.items():
                 ar.setdefault(k, []).append(series)
 
-    # Aggregate mean/std across seeds (ignoring any nan accuracies).
-    agg = {}
-    for r in cfg.rules_to_run:
-        agg[r] = {}
-        for split in runs[r]:
-            arr = np.asarray(runs[r][split], dtype=float)   # (n_runs, n_points)
-            agg[r][split] = {"mean": np.nanmean(arr, axis=0),
-                             "std": np.nanstd(arr, axis=0)}
-
-    # Aggregate the alignment cosines the same way (per rule × weight-key).
-    align_agg = {}
-    for r, per_key in align_runs.items():
-        align_agg[r] = {}
-        for k, seed_series in per_key.items():
-            arr = np.asarray(seed_series, dtype=float)      # (n_runs, n_points)
-            align_agg[r][k] = {"mean": np.nanmean(arr, axis=0),
-                               "std": np.nanstd(arr, axis=0)}
+    # Aggregate mean/std across seeds (ignoring any nan accuracies), and the alignment
+    # cosines the same way (per rule × weight-key).
+    agg = aggregate_runs(runs)
+    align_agg = aggregate_runs(align_runs)
 
     save_plot_data(cfg, record_steps, runs, agg, align_runs=align_runs,
                    align_agg=align_agg, reference=reference)

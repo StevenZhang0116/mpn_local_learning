@@ -537,6 +537,43 @@ RNN output naming is unchanged. Reload a saved figure without retraining via
 refer to the current process's experiment. Explore results with the analysis
 scripts in `notebooks/` (see [analysis_scripts.md](analysis_scripts.md)).
 
+### A run that is stopped early (`--save-every`)
+
+The checkpoints, the `.npz` and the figure are written when the run ends. A run stopped
+before that leaves `config.json` and the log, and no weights or curve arrays.
+`train_mpn.py --save-every N` also writes the checkpoints and the `.npz` after steps
+`N`, `2N`, ... (default 0: only at the end):
+
+```bash
+python scripts/training/train_mpn.py --task contextdelaydm1 --hidden 128 128 \
+  --steps 100000 --runs 1 --seed 0 --save-every 5000
+```
+
+- The files are the ones the end of the run writes, overwritten at each save, so
+  `load_net`, `replot_from_npz` and the analysis scripts read a stopped run as they
+  read a finished one. There is one file per rule and seed, not one per save.
+- Every checkpoint has `steps_done`, the number of training steps its weights have
+  taken: `--steps` after a finished run, fewer after a stopped one. A save at step `s`
+  (counted from 0, as in the log) holds `s + 1` steps. With `N` a multiple of 100, the
+  record interval, these are the weights the record of step `s` scored.
+- The `.npz` has `steps_done` (one entry per seed) and `complete`. In a file from an
+  unfinished run `complete` is False, the arrays have the shape of the finished run and
+  the curves are nan at the records not made yet. Finished seeds are whole, a seed not
+  started is all nan, and the mean and std use the seeds that have a value.
+  `replot_from_npz` draws such a file up to its last record and adds
+  `unfinished: <steps> of <total> steps` to the title.
+- Each file is written under a temporary name (`.tmp`) and then renamed, so a run
+  stopped while saving keeps the file of the save before.
+- Training is unchanged: curves and final weights are bitwise those of the run without
+  the flag. The log names the two destinations under its header and gets one line per
+  save, `saved at step <s>: networks and curves`. One save of a two-layer, width-128
+  run with two rules took about 0.05 s (two 0.7 MB checkpoints and the `.npz`; measured
+  once, on an A100 node writing to the home filesystem).
+- The saved files are for analysis. A run cannot be resumed from them: the optimizer
+  state is not saved.
+- The figure is still drawn only at the end. `train_rnn.py` and `train_gru.py` do not
+  have the flag.
+
 ## Console log
 
 Every `train_mpn.py` CLI invocation also mirrors stdout and stderr to

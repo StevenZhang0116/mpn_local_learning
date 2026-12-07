@@ -93,7 +93,9 @@ checkpoints/<run-id>/seed<N>/<rule>.pt (plus config.json in the run folder),
 figure/<run-id>.png, figure/<run-id>.npz and log/<run-id>.log. The
 timestamp is the ID's creation time (so names sort chronologically) and the hash
 keeps invocations distinct even within the same second. Architecture is also in
-figure titles and plot-data metadata.
+figure titles and plot-data metadata. The checkpoints, the .npz and the figure are
+written when the run ends; --save-every N also writes the checkpoints and the .npz
+every N steps, so that a run stopped early keeps them.
 """
 import argparse
 import sys
@@ -361,6 +363,10 @@ LOG_EVERY = 100               # score the held-out set and print a record every 
 FIG_DIR = str(_bootstrap.ROOT / "figure")        # saved figures and their plot data (.npz)
 CKPT_DIR = str(_bootstrap.ROOT / "checkpoints")  # saved trained networks
 SAVE_NETS = True              # save each trained network (per rule, per seed)
+# --save-every. 0: the networks and the curves (.npz) are written when the run ends, so a
+# run stopped before that leaves config.json and the log. N > 0: both are also written
+# after steps N, 2N, ... to the same files (see train_common.run_seed and run_experiment).
+SAVE_EVERY = 0
 
 DEVICE = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
 DTYPE = torch.float32         # float32 for speed (one_task.py also runs float32)
@@ -675,7 +681,7 @@ def _cfg():
         head_lr_mult=HEAD_LR_MULT, lr_schedule=LR_SCHEDULE,
         lr_patience=LR_PATIENCE, lr_factor=LR_FACTOR, optimizer=OPTIMIZER,
         log_every=LOG_EVERY, log_grad_align=LOG_GRAD_ALIGN, device=DEVICE, dtype=DTYPE,
-        fig_dir=FIG_DIR, ckpt_dir=CKPT_DIR, save_nets=SAVE_NETS,
+        fig_dir=FIG_DIR, ckpt_dir=CKPT_DIR, save_nets=SAVE_NETS, save_every=SAVE_EVERY,
         arch_tag=_arch_tag(), arch_desc=_arch_desc(),
         build_params=build_params,
         net_factory=lambda np_, verbose: net_cls(np_, verbose=verbose),
@@ -993,6 +999,14 @@ def parse_arguments(argv=None):
                         "random draw per invocation. Fix it to make two invocations "
                         "(e.g. --learning-signal exact_spatial vs local_readout) a PAIRED "
                         "comparison with identical init and training data.")
+    g.add_argument("--save-every", type=int, default=SAVE_EVERY, metavar="N",
+                   help="also write the checkpoints and the curves (.npz) after steps N, "
+                        "2N, ..., to the files the end of the run writes, so that a run "
+                        "stopped early keeps them. A file from an unfinished run has "
+                        "steps_done below --steps (and complete=False in the .npz, whose "
+                        "curves are nan after the last record). With N a multiple of 100 "
+                        "the saved weights are the ones the last record scored. Changes "
+                        "nothing in the training. Default: %(default)s (only at the end).")
     g.add_argument("--grad-align", action=argparse.BooleanOptionalAction, default=None,
                    help="BPTT gradient-alignment diagnostic at record steps (one extra "
                         "autograd pass per local rule per record step). Default: "
@@ -1190,6 +1204,8 @@ def validate_config(p, args):
                     f"--hidden); got {len(args.eta)}")
     if args.batch_size <= 0:
         p.error("--batch-size must be a positive integer")
+    if args.save_every < 0:
+        p.error("--save-every must be a nonnegative integer")
     return args
 
 
@@ -1212,6 +1228,7 @@ def main():
     global ACTIVATION, MP_INPUT_ROUTING, MP_INPUT_NORM, MP_INPUT_NORM_EPS, MP_INPUT_NORM_SKIP_FIRST
     global MP_WEIGHT_INIT_SCALE, MP_CHAINS, COACTIVATION_REG
     global ROW_GAIN_REG, ROW_GAIN_BALANCE, ROW_GAIN_LR, ROW_GAIN_SIGNAL
+    global SAVE_EVERY
     args = _parse_args()
     DFA_PRESET = args.dfa
     NET_TYPE = args.net
@@ -1225,6 +1242,7 @@ def main():
         # one int → scalar (single MP layer); several → list (deep MP stack).
         N_HIDDEN = args.hidden[0] if len(args.hidden) == 1 else args.hidden
     N_DATASETS = args.steps
+    SAVE_EVERY = args.save_every
     BATCH = args.batch_size
     LR = args.lr
     HEAD_LR_MULT = args.head_lr_mult
