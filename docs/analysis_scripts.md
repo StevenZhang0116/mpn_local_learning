@@ -205,6 +205,40 @@ and `readout` log what they print, to `<tag>_tuning_<time>_<pid>.log` and
 there, and what they show, are in
 [fixed_random_top1_twohop.md](fixed_random_top1_twohop.md).
 
+## RFLO against row-local under `learned_row_gain`
+
+```bash
+python scripts/analysis/row_gain_check.py <run>                       # seed 0, every saved rule
+python scripts/analysis/row_gain_check.py <run> --seed 1 --rules local_diag_rflo --trials 128
+```
+
+For a run made with `--mp-input-routing learned_row_gain`
+([plasticity_settings.md](plasticity_settings.md#learned-per-row-input-gains---mp-input-routing-learned_row_gain)),
+this reads the saved networks and compares the gradients of the MP weights under three
+rules at the saved weights: BPTT, `local_exact_rowlocal` and `local_diag_rflo`. Nothing is
+trained and the run is not modified. `<run>` is a folder under `checkpoints/` or a path.
+For each network (one per rule that trained one) and each MP layer the log gives:
+
+| Line | Content |
+|---|---|
+| `rows` | `sum_j p_ij^2` averaged over the rows, the number of one-hot rows, and the number of input channels that are some row's largest preference |
+| `RFLO vs row-local` | `\|G_rflo - G_rowlocal\| / \|G_rowlocal\|` of the layer's weight gradient over all synapses, over the kept synapses (each row's largest preference) with their share of the row-local gradient's squared norm, over the other synapses, over the one-hot rows and over the other rows |
+| `row-local vs BPTT`, `RFLO vs BPTT` | the same relative difference against BPTT; the first is rounding error in the top MP layer |
+
+The difference over all synapses is weighted by the gradient's squared norm, so one
+channel that holds most of it decides the figure (as it did under `--coactivation-reg`);
+the split shows the rest. On one-hot rows the difference is rounding error, which is the
+property the routing is after. A dash stands for a set of synapses whose reference
+gradient is zero: the synapses a one-hot row dropped have no gradient under any rule. A
+network of another routing has no preference rows and gets the overall figures alone.
+
+The trials are the run's validation set, or `--trials` of it at even spacing: the exact
+row-local trace holds `trials x n_out x n_out x n_in` numbers per layer, 6.4 GB for 384
+trials at width 128 in float64. The gradients are computed in float64 whatever the run
+used. Outputs go to `scripts/analysis/row_gain_check/` (`--output-dir` overrides it) as
+`<run>_seed<N>.log` and `.npz`, replacing those of an earlier call for the same run and
+seed.
+
 ## Where the angle accuracy of `contextdelaydm` is lost
 
 ```bash

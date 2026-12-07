@@ -185,6 +185,36 @@ class RunConfig:
     # config.json, the .npz and the log header, and each record then logs the per-layer
     # mean co-activation of the training batch (also kept as coactivation_L<n> curves).
     coactivation_reg: Optional[float] = None
+    # Preference rows of --mp-input-routing learned_row_gain (mpn.LEARNED_ROW_GAIN): the
+    # weight of their penalty and of its column term, the step of their projected
+    # gradient update, and whether they receive the task gradient ('task') or the
+    # penalty alone ('none'). None under any other routing; the net reads them from
+    # net_params. Recorded in the tag, config.json, the .npz and the log header, and
+    # each record logs the rows' state per MP layer (also kept as row_<name>_L<n> curves).
+    row_gain_reg: Optional[float] = None
+    row_gain_balance: Optional[float] = None
+    row_gain_lr: Optional[float] = None
+    row_gain_signal: Optional[str] = None
+
+
+ROW_GAIN_FIELDS = ("row_gain_reg", "row_gain_balance", "row_gain_lr", "row_gain_signal")
+
+
+def row_gain_settings(cfg):
+    """{option: value} of the learned_row_gain options; empty under any other routing."""
+    if getattr(cfg, "mp_input_routing", "dense") != "learned_row_gain":
+        return {}
+    return {name: getattr(cfg, name, None) for name in ROW_GAIN_FIELDS}
+
+
+def row_gain_note(cfg):
+    """The options in one phrase for the log header and the figure title ('' when off)."""
+    rows = row_gain_settings(cfg)
+    if not rows:
+        return ""
+    return (f"row penalty {rows['row_gain_reg']:g} (columns x{rows['row_gain_balance']:g}), "
+            f"row step {rows['row_gain_lr']:g}"
+            + ("" if rows["row_gain_signal"] == "task" else ", no task gradient to the rows"))
 
 
 # ─── Path helpers (read the passed cfg, i.e. the caller's live globals) ───────
@@ -200,6 +230,10 @@ def param_tag(cfg):
         tag += f"_act-{cfg.activation}"
     if getattr(cfg, "mp_input_routing", "dense") != "dense":
         tag += f"_routing-{cfg.mp_input_routing}"
+    rows = row_gain_settings(cfg)
+    if rows:
+        tag += (f"_rows-b{rows['row_gain_reg']:g}-g{rows['row_gain_balance']:g}-lr{rows['row_gain_lr']:g}"
+                + ("" if rows["row_gain_signal"] == "task" else "-notask"))
     if getattr(cfg, "mp_weight_init_scale", "legacy") != "legacy":
         tag += f"_winit-{cfg.mp_weight_init_scale}"
     if getattr(cfg, "mp_chains", False):
@@ -384,6 +418,16 @@ def effective_rule_summary(cfg, net, rule):
     the per-rule provenance: MP update, signal mode + feedback pathway, bias
     eligibility, the RFLO trace cap, and whether local readout heads are active.
     Separates 'which signal was selected' from 'is this run fully local'."""
+    # learned_row_gain: where the preference rows' task gradient comes from. No local
+    # rule produces it, so a local run that uses it is a hybrid and is labeled so.
+    rows = ""
+    if getattr(net, "_row_pref_params", dict)():
+        if getattr(net, "row_gain_signal", "task") != "task":
+            rows = ", row_pref=penalty only"
+        elif rule == "bptt":
+            rows = ", row_pref=BPTT"
+        else:
+            rows = ", row_pref=BPTT pass (hybrid)"
     if rule == "bptt":
         # bptt's MP layers and readout are always full BPTT. Its EMBEDDING is too,
         # except under input_mode three_factor, where the direct 3-factor rule is
@@ -395,8 +439,8 @@ def effective_rule_summary(cfg, net, rule):
         if has_embed and resolved == "three_factor":
             return ("algorithm=hybrid, mp_update=BPTT, input_update=three_factor, "
                     "input_signal=global, "
-                    f"input_feedback={getattr(net, 'feedback_mode', 'n/a')}, heads=unused")
-        return "mp_update=full BPTT (feedback/bias/heads unused)"
+                    f"input_feedback={getattr(net, 'feedback_mode', 'n/a')}, heads=unused" + rows)
+        return "mp_update=full BPTT (feedback/bias/heads unused)" + rows
     layers = getattr(net, "mp_layers", [])
     signal = getattr(cfg, "signal_mode", "") or getattr(net, "learning_signal", "global")
     parts = [f"signal={signal}", f"feedback={getattr(net, 'feedback_mode', 'n/a')}"]
@@ -411,7 +455,7 @@ def effective_rule_summary(cfg, net, rule):
         parts.append(f"rho={rho[0]:g}" if rho else "rho=none")
     n_heads = len(getattr(net, "_head_names", []))
     parts.append(f"heads={n_heads} active" if n_heads else "heads=none")
-    return ", ".join(parts)
+    return ", ".join(parts) + rows
 
 
 def validate_optim_options(lr, head_lr_mult, lr_schedule, lr_patience=30, lr_factor=0.95,
@@ -453,7 +497,10 @@ def make_optim(net, lr, weight_decay=0.0, *, head_lr_mult=1.0,
     """
     validate_optim_options(lr, head_lr_mult, lr_schedule, lr_patience, lr_factor,
                            optimizer, weight_decay)
-    trainable = [p for p in net.parameters() if p.requires_grad]
+    # The preference rows of learned_row_gain are updated by net.row_pref_step (a
+    # projected gradient step), not by this optimizer.
+    row_ids = {id(p) for p in getattr(net, "_row_pref_params", dict)().values()}
+    trainable = [p for p in net.parameters() if p.requires_grad and id(p) not in row_ids]
     if weight_decay:
         weight_ids = {id(parameter) for name, parameter in net._trainable_params().items()
                       if name.startswith('W')}
@@ -681,6 +728,7 @@ def run_seed(cfg, seed, record_steps):
         step_rates = {}  # effective post-scheduler rates (for the NEXT update)
         step_query_acc = {}
         step_coact = {}  # per-rule [mean co-activation per MP layer] at record steps
+        step_rows = {}   # per-rule {name: [value per MP layer]} of the preference rows
         for rule in cfg.rules_to_run:
             net = nets[rule]
             trainable, opt, sch = optims[rule]
@@ -729,6 +777,10 @@ def run_seed(cfg, seed, record_steps):
             opt.step()
             if net.param_clamping:
                 net.param_clamp()
+            # learned_row_gain: the preference rows take their own projected gradient
+            # step (None for every other net and routing).
+            row_step = getattr(net, "row_pref_step", None)
+            row_norms = row_step(cfg.grad_clip) if row_step is not None else None
             if cuda:
                 torch.cuda.synchronize()
             t_opt[rule] += time.perf_counter() - t0
@@ -774,6 +826,14 @@ def run_seed(cfg, seed, record_steps):
                     step_coact[rule] = [float(value) for value in coact]
                     for n, value in enumerate(step_coact[rule]):
                         curves[rule].setdefault(f"coactivation_L{n}", []).append(value)
+                # The preference rows after this update, and the two terms of the step
+                # that produced them (only with learned_row_gain).
+                if row_norms is not None:
+                    step_rows[rule] = {name: [float(value) for value in values]
+                                       for name, values in {**net.row_pref_stats(), **row_norms}.items()}
+                    for name, values in step_rows[rule].items():
+                        for n, value in enumerate(values):
+                            curves[rule].setdefault(f"row_{name}_L{n}", []).append(value)
                 # Local readout heads (local rules under a local learning_signal):
                 # each head's train loss + train accuracy on this batch, logged
                 # BESIDE the main readout's (never mixed into it).
@@ -826,6 +886,14 @@ def run_seed(cfg, seed, record_steps):
                 if r in step_coact:
                     coact_txt = "  ".join(f"L{n}={value:.4f}" for n, value in enumerate(step_coact[r]))
                     print(f"    {' ' * 6}  {'':<{label_w}}   coactivation  {coact_txt}")
+                if r in step_rows:
+                    rows = step_rows[r]
+                    rows_txt = "  ".join(
+                        f"L{n}: sum p^2={rows['concentration'][n]:.4f} one-hot={rows['one_hot'][n]:.2f} "
+                        f"channels={rows['channels'][n]:.0f} "
+                        f"grad task/penalty={rows['task_grad'][n]:.1e}/{rows['penalty_grad'][n]:.1e}"
+                        for n in range(len(rows['concentration'])))
+                    print(f"    {' ' * 6}  {'':<{label_w}}   row gains  {rows_txt}")
                 # Local readout heads: one indented sub-line per rule that has them
                 # (head index = the MP layer it reads; the top layer is the main readout).
                 aux = step_aux.get(r)
@@ -1022,6 +1090,7 @@ def save_plot_data(cfg, record_steps, runs, agg, path=None,
     }
     if getattr(cfg, "coactivation_reg", None) is not None:
         out["coactivation_reg"] = cfg.coactivation_reg
+    out.update(row_gain_settings(cfg))
     for r in cfg.rules_to_run:
         for split in runs[r]:
             out[f"runs__{r}__{split}"] = np.asarray(runs[r][split], dtype=float)
@@ -1151,6 +1220,7 @@ def save_config(cfg, path=None):
             record["mp_chains"] = True
         if getattr(cfg, "coactivation_reg", None) is not None:
             record["coactivation_reg"] = cfg.coactivation_reg
+        record.update(row_gain_settings(cfg))
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "w") as fh:
             json.dump(record, fh, indent=2)
@@ -1232,6 +1302,7 @@ def run_experiment(cfg):
           f"{f'  (MP-input routing: {cfg.mp_input_routing})' if getattr(cfg, 'mp_input_routing', 'dense') != 'dense' else ''}"
           f"{'  (chain computation)' if getattr(cfg, 'mp_chains', False) else ''}"
           f"{f'  (co-activation penalty: {cfg.coactivation_reg:g})' if getattr(cfg, 'coactivation_reg', None) is not None else ''}"
+          f"{f'  ({row_gain_note(cfg)})' if row_gain_note(cfg) else ''}"
           f"{f'  (MP-input norm: {cfg.mp_input_norm}' + (', layer 0 un-normalized' if getattr(cfg, 'mp_input_norm_skip_first', False) else '') + ')' if getattr(cfg, 'mp_input_norm', 'none') != 'none' else ''}"
           f"{f'  (residual scale={cfg.residual_scale:g})' if getattr(cfg, 'mp_residual', False) else ''}"
           f"{f'  (cross-layer x{cfg.cross_layer_steps})' if getattr(cfg, 'cross_layer_steps', 0) else ''}"
@@ -1305,6 +1376,8 @@ def run_experiment(cfg):
                if getattr(cfg, "cross_layer_steps", 0) else "")
     coact_note = (f", co-activation penalty {cfg.coactivation_reg:g}"
                   if getattr(cfg, "coactivation_reg", None) is not None else "")
+    if row_gain_note(cfg):
+        coact_note += f", {row_gain_note(cfg)}"
     inmode_note = ("" if getattr(cfg, "input_mode", "match") == "match"
                    else f", input={cfg.input_mode}")
     signal_note = ("" if getattr(cfg, "learning_signal", "global") == "global"

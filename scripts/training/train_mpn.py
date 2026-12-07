@@ -36,6 +36,10 @@ ReduceLROnPlateau, tanh) follow one_task.py of the upstream MultiTaskMPN reposit
 that file is not part of this one, and the `# one_task.py:` comments below refer to it. Modulation bounds default to [-1, 1]; L2 weight
 regularization is disabled by default, and so is the co-activation penalty on the MP
 layers' inputs (--coactivation-reg). Logged losses remain task losses.
+Under --mp-input-routing learned_row_gain every MP layer also has preference rows that
+set each unit's input gains; they are not in the optimizer and take a projected gradient
+step of their own after each of its steps (--row-gain-reg, --row-gain-balance,
+--row-gain-lr, --row-gain-signal).
 Shared machinery lives in train_common.py.
 
 A local update is LEARNING SIGNAL x ELIGIBILITY, and the three CLI axes are kept
@@ -218,8 +222,26 @@ ACTIVATION = "tanh"
 # The forward read, Hebbian write and eligibility use the routed input, and the
 # residual skip carries the full stream. With a top-1 mode (and no RFLO
 # gain cap) local_diag_rflo's MP weight eligibility equals local_exact_rowlocal's;
-# k > 1 does not have that property. --mp-input-routing on CLI.
+# k > 1 does not have that property. "learned_row_gain" hands every neuron the whole
+# input scaled by gains of its own, g = p / max(p) from a learned preference row p on
+# the simplex: the dense layer for uniform rows, a row of fixed_random_top1 for a
+# one-hot row, on which the same equality holds. --mp-input-routing on CLI.
 MP_INPUT_ROUTING = "dense"
+# The preference rows of learned_row_gain (dmpn, the exact_spatial signal; see
+# mpn.LEARNED_ROW_GAIN and DeepMultiPlasticNet.row_pref_step). After every optimizer
+# step the rows take a projected gradient step of size ROW_GAIN_LR on
+#   task loss + ROW_GAIN_REG * sum over MP layers of (R_rows + ROW_GAIN_BALANCE * R_columns),
+# R_rows = mean_i (1 - sum_j p_ij^2) and R_columns = mean_j (sum_i p_ij - n_out/n_in)^2.
+# ROW_GAIN_SIGNAL "task" gives them the task gradient (by BPTT, also in a local run,
+# which is then a hybrid); "none" leaves the penalty alone, and a local run local.
+# --row-gain-reg / --row-gain-balance / --row-gain-lr / --row-gain-signal on CLI; the
+# values below are what a flag left out resolves to.
+ROW_GAIN_REG = 0.0
+ROW_GAIN_BALANCE = 1.0
+ROW_GAIN_LR = mpn.ROW_GAIN_LR
+ROW_GAIN_SIGNAL = "task"
+ROW_GAIN_DEFAULTS = dict(row_gain_reg=ROW_GAIN_REG, row_gain_balance=ROW_GAIN_BALANCE,
+                         row_gain_lr=ROW_GAIN_LR, row_gain_signal=ROW_GAIN_SIGNAL)
 MP_WEIGHT_INIT_SCALE = "legacy"
 # Under fixed_random_top1 every MP unit has one input, so a layer's (batch, post, pre)
 # memory holds one used entry per post unit. --mp-chains builds the network as
@@ -384,6 +406,15 @@ def _mp_residual():
     return bool(MP_RESIDUAL)
 
 
+def _row_gain_options():
+    """The learned_row_gain options as the keyword set the net and RunConfig read; empty
+    under any other routing, so nothing is recorded for a run that does not use it."""
+    if MP_INPUT_ROUTING != mpn.LEARNED_ROW_GAIN:
+        return {}
+    return dict(row_gain_reg=ROW_GAIN_REG, row_gain_balance=ROW_GAIN_BALANCE,
+                row_gain_lr=ROW_GAIN_LR, row_gain_signal=ROW_GAIN_SIGNAL)
+
+
 def build_params():
     """(task, train, net) param dicts for the chosen network on one task, in the
     optional modulation bounds, L2 weight regularization and co-activation penalty
@@ -502,6 +533,7 @@ def build_params():
         net_params["mp_chains"] = True
     if COACTIVATION_REG is not None:
         net_params["coactivation_reg"] = COACTIVATION_REG   # likewise only when given
+    net_params.update(_row_gain_options())                  # likewise only under that routing
     if LAM is not None:
         # The core prioritizes m_time_scale over lam_clamp, so keep only the
         # explicit decay when requested; its time constant is derived from dt.
@@ -630,6 +662,7 @@ def _cfg():
         mp_weight_init_scale=MP_WEIGHT_INIT_SCALE,
         mp_chains=MP_CHAINS,
         coactivation_reg=COACTIVATION_REG,
+        **_row_gain_options(),
         mp_input_norm=MP_INPUT_NORM, mp_input_norm_eps=MP_INPUT_NORM_EPS,
         mp_input_norm_skip_first=MP_INPUT_NORM_SKIP_FIRST,
         mp_residual=_mp_residual(), residual_scale=RESIDUAL_SCALE,
@@ -739,7 +772,8 @@ def parse_arguments(argv=None):
                    default=MP_WEIGHT_INIT_SCALE,
                    help="Scale new MP weights by sqrt(input width / active inputs per row) "
                         "with active_fanin. The default legacy uses the original initialization.")
-    g.add_argument("--mp-input-routing", default=MP_INPUT_ROUTING, metavar="{dense,top<k>_abs,cyclic_top1,row_top1_abs,fixed_random_top1}",
+    g.add_argument("--mp-input-routing", default=MP_INPUT_ROUTING,
+                   metavar="{dense,top<k>_abs,cyclic_top1,row_top1_abs,fixed_random_top1,learned_row_gain}",
                    help="presynaptic routing in every MP layer. top<k>_abs (top1_abs, top4_abs, "
                         "...) keeps the k signed largest-magnitude components per sample and time "
                         "step after any RMS norm (lower index on ties) and zeroes the rest; a "
@@ -750,7 +784,32 @@ def parse_arguments(argv=None):
                         "using fixed positive gains. fixed_random_top1 assigns one permanent input per "
                         "neuron at initialization, a random permutation for equal widths. "
                         "Top-1 modes give exact within-layer diagonal MP weight eligibility "
-                        "with the RFLO trace-gain cap off (--rflo-trace-rho unset). Default: %(default)s.")
+                        "with the RFLO trace-gain cap off (--rflo-trace-rho unset). "
+                        "learned_row_gain gives every neuron the whole input times gains of its "
+                        "own, p / max(p) from a learned preference row p on the simplex, in the "
+                        "read, the Hebbian write and the eligibility: the dense layer for uniform "
+                        "rows, where it starts, and fixed_random_top1 once every row is one-hot "
+                        "(see the --row-gain-* flags; requires --net dmpn and the exact_spatial "
+                        "signal). Default: %(default)s.")
+    g.add_argument("--row-gain-reg", type=float, default=None, metavar="BETA",
+                   help="with --mp-input-routing learned_row_gain: weight of the penalty on the "
+                        "preference rows, summed over the MP layers, mean_i (1 - sum_j p_ij^2) "
+                        "plus --row-gain-balance times mean_j (sum_i p_ij - n_out/n_in)^2. The "
+                        "first term is zero when every row is one-hot, the second when the rows "
+                        f"share the input channels evenly. Default: {ROW_GAIN_REG:g}.")
+    g.add_argument("--row-gain-balance", type=float, default=None, metavar="GAMMA",
+                   help="weight of the penalty's column term relative to its row term. "
+                        f"Default: {ROW_GAIN_BALANCE:g}.")
+    g.add_argument("--row-gain-lr", type=float, default=None, metavar="LR",
+                   help="step of the projected gradient update the preference rows take after "
+                        "every optimizer step (they are not in the Adam optimizer). With the "
+                        "row term alone a row's distance from uniform grows by e every "
+                        f"n_out / (2 LR BETA) steps. Default: {ROW_GAIN_LR:g}.")
+    g.add_argument("--row-gain-signal", choices=["task", "none"], default=None,
+                   help="task: the preference rows descend the task loss plus the penalty; the "
+                        "task gradient is BPTT's, also in a local run, which is then a hybrid. "
+                        "none: the penalty alone, and a local run stays local. "
+                        f"Default: {ROW_GAIN_SIGNAL}.")
     g.add_argument("--mp-chains", action=argparse.BooleanOptionalAction, default=MP_CHAINS,
                    help="with --mp-input-routing fixed_random_top1: keep one memory entry per unit "
                         "(batch x units) instead of the dense (batch x post x pre) matrix of which "
@@ -1047,6 +1106,23 @@ def validate_config(p, args):
             rflo_trace_rho=args.rflo_trace_rho)
         if missing:
             p.error("--mp-chains requires " + ", ".join(missing))
+    row_flags = (("--row-gain-reg", args.row_gain_reg), ("--row-gain-balance", args.row_gain_balance),
+                 ("--row-gain-lr", args.row_gain_lr), ("--row-gain-signal", args.row_gain_signal))
+    if args.mp_input_routing == mpn.LEARNED_ROW_GAIN:
+        missing = [needed for met, needed in (
+            (args.net == "dmpn", "--net dmpn"),
+            (args.feedback == "exact_spatial" and not local_signal,
+             "--learning-signal exact_spatial")) if not met]
+        if missing:
+            p.error(f"--mp-input-routing {mpn.LEARNED_ROW_GAIN} requires " + ", ".join(missing))
+        for flag, value in row_flags[:3]:
+            positive = flag == "--row-gain-lr"
+            if value is not None and (not np.isfinite(value) or value < 0 or (positive and value == 0)):
+                p.error(f"{flag} must be finite and {'positive' if positive else 'nonnegative'}")
+    elif any(value is not None for _, value in row_flags):
+        p.error(", ".join(flag for flag, value in row_flags if value is not None)
+                + f" need{'s' if sum(value is not None for _, value in row_flags) == 1 else ''} "
+                  f"--mp-input-routing {mpn.LEARNED_ROW_GAIN}")
     if args.coactivation_reg is not None:
         if not np.isfinite(args.coactivation_reg) or args.coactivation_reg < 0:
             p.error("--coactivation-reg must be finite and nonnegative")
@@ -1135,6 +1211,7 @@ def main():
     global RESIDUAL_SCALE
     global ACTIVATION, MP_INPUT_ROUTING, MP_INPUT_NORM, MP_INPUT_NORM_EPS, MP_INPUT_NORM_SKIP_FIRST
     global MP_WEIGHT_INIT_SCALE, MP_CHAINS, COACTIVATION_REG
+    global ROW_GAIN_REG, ROW_GAIN_BALANCE, ROW_GAIN_LR, ROW_GAIN_SIGNAL
     args = _parse_args()
     DFA_PRESET = args.dfa
     NET_TYPE = args.net
@@ -1174,6 +1251,10 @@ def main():
     MP_WEIGHT_INIT_SCALE = args.mp_weight_init_scale
     MP_CHAINS = args.mp_chains
     COACTIVATION_REG = args.coactivation_reg
+    ROW_GAIN_REG, ROW_GAIN_BALANCE, ROW_GAIN_LR, ROW_GAIN_SIGNAL = (
+        default if given is None else given for default, given in zip(
+            ROW_GAIN_DEFAULTS.values(),
+            (args.row_gain_reg, args.row_gain_balance, args.row_gain_lr, args.row_gain_signal)))
     MP_INPUT_NORM = args.mp_input_norm
     MP_INPUT_NORM_EPS = args.mp_input_norm_eps
     MP_INPUT_NORM_SKIP_FIRST = args.mp_input_norm_skip_first

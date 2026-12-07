@@ -1229,21 +1229,88 @@ class MultiPlasticLayer(BaseNetworkFunctions):
 
 _TOP_K_ROUTING = re.compile(r"top([1-9]\d*)_abs")
 _ROW_TOP1_ROUTINGS = ('row_top1_abs', 'fixed_random_top1')
+# Every postsynaptic row i scales the whole input by gains of its own,
+#     u[i, j] = g[i, j] x[j],   g[i, j] = p[i, j] / max_k p[i, k],
+# from a learned preference row p[i] on the probability simplex (layer.row_pref).
+# Uniform preferences give the dense layer, a one-hot row a row of 'fixed_random_top1'.
+LEARNED_ROW_GAIN = 'learned_row_gain'
+# Routings under which each row consumes an input of its own, (batch, row, input).
+_ROW_ROUTINGS = (*_ROW_TOP1_ROUTINGS, LEARNED_ROW_GAIN)
+# Relative size of the perturbation around uniform preferences at initialization. It
+# breaks the tie for each row's largest entry; uniform rows are a stationary point of
+# the concentration penalty.
+ROW_PREF_INIT_NOISE = 0.01
+# Default step of the projected gradient update of the preference rows. A step moves a
+# gain by about (step * norm of the layer's task gradient for the rows); that norm was
+# 0.3 to 1.2 after the first steps on twohop_K4_d15 at widths 32 and 128, so 0.01 moves a
+# gain by about half a percent per step, the order of Adam's steps on the weights at 1e-3.
+ROW_GAIN_LR = 0.01
 
 
 def mp_input_routing_k(routing):
     """How many presynaptic components an MP layer keeps under `routing`: None for
-    'dense' (all of them), one for cyclic or per-row top-1, or k for 'top<k>_abs'.
-    Any other name raises ValueError."""
-    if routing == 'dense':
+    'dense' and 'learned_row_gain' (all of them), one for cyclic or per-row top-1, or
+    k for 'top<k>_abs'. Any other name raises ValueError."""
+    if routing in ('dense', LEARNED_ROW_GAIN):
         return None
     if routing == 'cyclic_top1' or routing in _ROW_TOP1_ROUTINGS:
         return 1
     match = _TOP_K_ROUTING.fullmatch(routing) if isinstance(routing, str) else None
     if match is None:
-        raise ValueError("mp_input_routing must be 'dense', 'cyclic_top1', 'row_top1_abs', 'fixed_random_top1' or 'top<k>_abs' with k >= 1 "
+        raise ValueError("mp_input_routing must be 'dense', 'cyclic_top1', 'row_top1_abs', 'fixed_random_top1', "
+                         "'learned_row_gain' or 'top<k>_abs' with k >= 1 "
                          f"(e.g. 'top1_abs', 'top4_abs'), got {routing!r}")
     return int(match.group(1))
+
+
+def row_gains(pref):
+    """g[i, j] = p[i, j] / max_k p[i, k]: each row's leading input passes at full size
+    and every other one in proportion to its preference. Differentiable in p away from
+    a tie for the largest entry."""
+    return pref / pref.amax(dim=-1, keepdim=True)
+
+
+def initial_row_pref(n_output, n_input, seed):
+    """Preference rows close to uniform: (1 + ROW_PREF_INIT_NOISE * U(-1, 1)) / n_input,
+    renormalized. Drawn from a generator of its own, so building a layer with
+    preferences leaves the global random streams, and with them every other initial
+    parameter, where a dense layer leaves them."""
+    generator = torch.Generator().manual_seed(seed)
+    noise = 2.0 * torch.rand(n_output, n_input, generator=generator, dtype=torch.float64) - 1.0
+    pref = 1.0 + ROW_PREF_INIT_NOISE * noise
+    return pref / pref.sum(dim=-1, keepdim=True)
+
+
+def project_rows_to_simplex(p):
+    """Euclidean projection of every row onto the probability simplex: the nearest
+    point with nonnegative entries that sum to one (the sort-based construction of
+    Held, Wolfe and Crowder 1974). Entries below the row's threshold become exactly
+    zero."""
+    n = p.size(-1)
+    ordered = torch.sort(p, dim=-1, descending=True).values
+    excess = ordered.cumsum(dim=-1) - 1.0
+    counts = torch.arange(1, n + 1, device=p.device, dtype=p.dtype)
+    kept = (ordered - excess / counts > 0).sum(dim=-1, keepdim=True)     # >= 1 in every row
+    threshold = excess.gather(-1, kept - 1) / kept.to(p.dtype)
+    return (p - threshold).clamp_min(0.0)
+
+
+def row_pref_penalty_and_grad(pref, balance):
+    """The penalty on one layer's preference rows and its gradient:
+
+        R = R_rows + balance * R_columns
+        R_rows    = mean_i (1 - sum_j p_ij^2)             zero iff every row is one-hot
+        R_columns = mean_j (sum_i p_ij - n_out / n_in)^2  zero iff the rows share the
+                                                          input channels evenly
+
+    With n_out == n_in both vanish exactly at the permutation matrices. Returns
+    (R_rows, R_columns, dR/dP)."""
+    n_out, n_in = pref.shape
+    rows = 1.0 - pref.square().sum(dim=-1).mean()
+    surplus = pref.sum(dim=0) - n_out / n_in
+    columns = surplus.square().mean()
+    grad = -2.0 * pref / n_out + (2.0 * balance / n_in) * surplus.unsqueeze(0)
+    return rows, columns, grad
 
 
 def mp_weight_init_gain(n_input, routing, mode):
@@ -1293,6 +1360,7 @@ class _MPInputJacobian(NamedTuple):
     winners: Optional[torch.Tensor]
     normalized: Optional[torch.Tensor]
     rms: Optional[torch.Tensor]
+    gain: Optional[torch.Tensor] = None   # (row, input) gains of 'learned_row_gain'
 
 
 class MultiPlasticNetBase(BaseNetwork):
@@ -1304,6 +1372,8 @@ class MultiPlasticNetBase(BaseNetwork):
 
     # Whole-module checkpoints saved before routing was added use dense inputs.
     mp_input_routing = 'dense'
+    # Whether the preference rows of 'learned_row_gain' receive the task gradient.
+    row_gain_signal = 'task'
 
     @property
     def resolved_local_bias_modes(self):
@@ -1457,6 +1527,11 @@ class MultiPlasticNetBase(BaseNetwork):
             inputs = torch.randperm(layer.n_input, device=layer.W.device)
             slots = torch.randperm(layer.n_output, device=layer.W.device) % layer.n_input
             layer.register_buffer('routing_index', inputs[slots])
+        elif self.mp_input_routing == LEARNED_ROW_GAIN:
+            # One generator per layer, seeded from the run's seed and the layer's index.
+            seed = (torch.initial_seed() + 7919 * (int(ml_params.get('mpl_name', 0)) + 1)) % (2 ** 63 - 1)
+            pref = initial_row_pref(layer.n_output, layer.n_input, seed)
+            layer.row_pref = nn.Parameter(pref.to(dtype=layer.W.dtype, device=layer.W.device))
         return layer
 
     def reset_state(self, B=1):
@@ -1490,10 +1565,17 @@ class MultiPlasticNetBase(BaseNetwork):
         'top<k>_abs' keeps the k largest-magnitude components; an input with k or
         fewer components is left whole. 'cyclic_top1' reads (time + layer) % width.
         Per-row top-1 adds a postsynaptic axis before the input axis. Cache indices
-        for the manual VJP, even on ties and all-zero inputs.
+        for the manual VJP, even on ties and all-zero inputs. 'learned_row_gain' adds
+        the same axis and multiplies every row by its gains; the context keeps them.
         """
         normalized, rms = self._mp_input_norm_forward(x, layer_idx)
         k = mp_input_routing_k(self.mp_input_routing)
+        if self.mp_input_routing == LEARNED_ROW_GAIN:
+            gain = row_gains(self.mp_layers[layer_idx].row_pref)
+            if self.row_gain_signal != 'task':
+                gain = gain.detach()   # the preferences then move under their penalty alone
+            context = _MPInputJacobian(None, normalized if rms is not None else None, rms, gain)
+            return normalized.unsqueeze(-2) * gain, context
         if self.mp_input_routing in _ROW_TOP1_ROUTINGS:
             layer = self.mp_layers[layer_idx]
             if self.mp_input_routing == 'fixed_random_top1':
@@ -1520,7 +1602,9 @@ class MultiPlasticNetBase(BaseNetwork):
         """Map an MP branch signal back to the residual stream at the same step."""
         if context is None:
             return grad
-        if context.winners is not None:
+        if context.gain is not None:
+            grad = (grad * context.gain).sum(-2)  # each row's signal through its own gains
+        elif context.winners is not None:
             grad = _keep_winners(grad, context.winners)
             if self.mp_input_routing in _ROW_TOP1_ROUTINGS:
                 grad = grad.sum(-2)  # sum row contributions after masking each row
@@ -1624,6 +1708,12 @@ class MultiPlasticNet(MultiPlasticNetBase):
         # output_matrix controls readout trainability (see MultiPlasticNetBase);
         # set before super().__init__ so the MP layer construction can read it.
         self.output_matrix = net_params.get('output_matrix', '')
+
+        if net_params.get('mp_input_routing', 'dense') == LEARNED_ROW_GAIN:
+            raise ValueError(
+                f"mp_input_routing='{LEARNED_ROW_GAIN}' needs DeepMultiPlasticNet (net_type "
+                "'dmpn'), which updates the preference rows; one hidden width gives the "
+                "same single MP layer")
 
         # Learning rule for sequence_gradients():
         #   'bptt'                 — autograd through the unrolled forward+M-update
@@ -2134,6 +2224,44 @@ class DeepMultiPlasticNet(MultiPlasticNetBase):
                 "coactivation_reg requires mp_input_routing='dense': a routed layer does "
                 f"not read the stream the penalty is defined on ('{self.mp_input_routing}')")
 
+        # Preference rows of mp_input_routing='learned_row_gain' (see LEARNED_ROW_GAIN):
+        #   row_gain_reg      beta >= 0, weight of the penalty on the rows, summed over
+        #                     the MP layers (row_pref_penalty_and_grad)
+        #   row_gain_balance  gamma >= 0, weight of the penalty's column term
+        #   row_gain_lr       step of the projected gradient update (row_pref_step)
+        #   row_gain_signal   'task': the rows descend the task loss plus the penalty;
+        #                     'none': the penalty alone
+        # The rows have no local rule yet. Under 'task' bptt differentiates them and a
+        # local rule takes that gradient from a BPTT pass (_apply_row_pref_signal), so
+        # the option needs the global signal on the exact_spatial pathway, like
+        # input_mode='exact'. The MP weights, biases and the embedding keep their rules:
+        # the read, the Hebbian write and every eligibility trace consume the gained
+        # input a layer's rows are handed.
+        row_gain_options = {name: cfg.get(name) for name in
+                            ('row_gain_reg', 'row_gain_balance', 'row_gain_lr', 'row_gain_signal')}
+        if self.mp_input_routing != LEARNED_ROW_GAIN:
+            given = [name for name, value in row_gain_options.items() if value is not None]
+            if given:
+                raise ValueError(f"{', '.join(given)} need mp_input_routing='{LEARNED_ROW_GAIN}'")
+        else:
+            defaults = dict(row_gain_reg=0.0, row_gain_balance=1.0, row_gain_lr=ROW_GAIN_LR,
+                            row_gain_signal='task')
+            chosen = {name: defaults[name] if value is None else value
+                      for name, value in row_gain_options.items()}
+            self.row_gain_signal = chosen.pop('row_gain_signal')
+            if self.row_gain_signal not in ('task', 'none'):
+                raise ValueError("row_gain_signal must be 'task' or 'none'")
+            for name, value in chosen.items():
+                value = float(value)
+                if not math.isfinite(value) or value < 0 or (name == 'row_gain_lr' and value == 0):
+                    raise ValueError(f"{name} must be finite and "
+                                     f"{'positive' if name == 'row_gain_lr' else 'nonnegative'}")
+                setattr(self, name, value)
+            if self.feedback_mode != 'exact_spatial' or self.learning_signal != 'global':
+                raise ValueError(
+                    f"mp_input_routing='{LEARNED_ROW_GAIN}' requires feedback_mode="
+                    "'exact_spatial' and learning_signal='global'")
+
         # The diag_mtrace input rule keeps ONE modulation column per embedding row
         # (dM0[i,j]/dU[j,k]); under the RMS norm every embedding row enters every
         # normalized column through the shared denominator, so that diagonal
@@ -2493,7 +2621,7 @@ class DeepMultiPlasticNet(MultiPlasticNetBase):
         return any(self._embed_grad_flags())
 
     def _input_mtrace_step(self, trace, features, embed_prime, x, post,
-                           phi_prime, signal, eta, lam, winners=None):
+                           phi_prime, signal, eta, lam, winners=None, gain=None):
         """Advance a diagonal-column input sensitivity, before the M write.
 
         trace[b,i,j,k] approximates dM0[b,i,j]/dU[j,k]; derivatives of
@@ -2502,7 +2630,8 @@ class DeepMultiPlasticNet(MultiPlasticNetBase):
         optionally a constant 1 for the input bias. No parameter gradients are
         propagated through optimizer steps: weights are fixed during the unroll.
 
-        D[j,k] = phi_embed'[j] * features[k], gated by the winners for routed MP inputs.
+        D[j,k] = phi_embed'[j] * features[k], gated by the winners for routed MP inputs
+        and scaled by row i's gain g[i,j] under learned_row_gain.
         C[i,j,k] = phi0'[i] W0[i,j] ((1+M0[i,j]) D[j,k] + x[j] trace[i,j,k])
         Additive: C = phi0' * ((W0+M0)*D + x*trace).
         raw_trace = lam*trace + eta*(post[i]*D[j,k] + x[j]*C[i,j,k])
@@ -2520,6 +2649,8 @@ class DeepMultiPlasticNet(MultiPlasticNetBase):
         if winners is not None:
             row_winners = winners if x.ndim == 3 else winners.unsqueeze(1)
             branch_prime = _keep_winners(branch_prime.expand_as(mp_row_inputs(x)), row_winners)
+        elif gain is not None:      # learned_row_gain: row i reads g[i, j] times embedding unit j
+            branch_prime = branch_prime * gain
         direct = branch_prime.unsqueeze(-1) * features[:, None, None, :]
         routed_x = mp_row_inputs(x).unsqueeze(-1)
         if layer.mp_type == 'mult':
@@ -2621,7 +2752,7 @@ class DeepMultiPlasticNet(MultiPlasticNetBase):
     def _mp_backproject(self, n, delta, context, weights=None):
         """Keep each row's contribution until its routing mask has been applied."""
         layer = self.mp_layers[n]
-        if self.mp_input_routing in _ROW_TOP1_ROUTINGS:
+        if self.mp_input_routing in _ROW_ROUTINGS:
             if weights is None:
                 weights = layer.get_modulated_weights()
             grad = delta.unsqueeze(-1) * weights
@@ -2891,6 +3022,74 @@ class DeepMultiPlasticNet(MultiPlasticNetBase):
                 ps[b_name] = getattr(self, b_name)
         return {k: v for k, v in ps.items() if v.requires_grad}
 
+    def _row_pref_params(self):
+        """The preference rows of every MP layer under learned_row_gain, keyed
+        'row_pref', 'row_pref1', ... by layer like the MP weights; empty under any
+        other routing. Kept apart from _trainable_params: row_pref_step updates them
+        (they are not in the Adam optimizer), and they are neither decayed nor among
+        the BPTT-alignment columns."""
+        if self.mp_input_routing != LEARNED_ROW_GAIN:
+            return {}
+        return {f"row_pref{'' if n == 0 else n}": layer.row_pref
+                for n, layer in enumerate(self.mp_layers)}
+
+    @torch.no_grad()
+    def row_pref_step(self, grad_clip=None):
+        """One projected gradient step on the preference rows of every MP layer:
+
+            P <- project(P - row_gain_lr * (task gradient + row_gain_reg * dR/dP))
+
+        R is the penalty of row_pref_penalty_and_grad, the projection is onto the
+        simplex of each row, and the task gradient is what sequence_gradients left in
+        .grad (nothing under row_gain_signal='none'). The task gradients of all layers
+        are clipped together to norm grad_clip; the penalty's gradient is bounded and
+        is left as it is. Returns {'task_grad', 'penalty_grad'}, the per-layer (L,)
+        norms of the two terms as they entered the step (the task gradient after
+        clipping, the penalty's times row_gain_reg), each after removing its mean over
+        a row, the part a step along the simplex keeps; None when the routing has no
+        preference rows."""
+        prefs = self._row_pref_params()
+        if not prefs:
+            return None
+        task = [p.grad for p in prefs.values()]
+        scale = 1.0
+        if grad_clip is not None:
+            total = math.sqrt(sum(float(g.square().sum()) for g in task if g is not None))
+            if total > grad_clip:
+                scale = grad_clip / total
+        along = lambda g: (g - g.mean(dim=-1, keepdim=True)).norm()
+        task_norms, penalty_norms = [], []
+        for p, g in zip(prefs.values(), task):
+            penalty_grad = self.row_gain_reg * row_pref_penalty_and_grad(p, self.row_gain_balance)[2]
+            penalty_norms.append(along(penalty_grad))
+            task_norms.append(p.new_zeros(()) if g is None else scale * along(g))
+            step = penalty_grad if g is None else penalty_grad + scale * g
+            p.copy_(project_rows_to_simplex(p - self.row_gain_lr * step))
+        return {'task_grad': torch.stack(task_norms), 'penalty_grad': torch.stack(penalty_norms)}
+
+    @torch.no_grad()
+    def row_pref_stats(self):
+        """Where the preference rows stand, per MP layer as (L,) tensors:
+          'concentration'    mean over rows of sum_j p_ij^2: 1 / n_in for uniform rows,
+                             1 when every row is one-hot
+          'one_hot'          fraction of rows with a single nonzero entry
+          'channels'         number of input channels that are some row's largest entry
+          'penalty_rows', 'penalty_columns'   the two terms of the penalty
+        None when the routing has no preference rows."""
+        prefs = self._row_pref_params()
+        if not prefs:
+            return None
+        stats = {name: [] for name in ('concentration', 'one_hot', 'channels',
+                                       'penalty_rows', 'penalty_columns')}
+        for p in prefs.values():
+            rows, columns, _ = row_pref_penalty_and_grad(p, self.row_gain_balance)
+            stats['concentration'].append(1.0 - rows)
+            stats['one_hot'].append(((p > 0).sum(dim=-1) == 1).to(p.dtype).mean())
+            stats['channels'].append(p.argmax(dim=-1).unique().numel() * p.new_ones(()))
+            stats['penalty_rows'].append(rows)
+            stats['penalty_columns'].append(columns)
+        return {name: torch.stack(values) for name, values in stats.items()}
+
     def _head_outputs(self, h):
         """Auxiliary head predictions q^(n) = C_n h[n+1] + c_n for every head, from
         the per-step stream list h of _forward_local_stack. Linear, so dL/dC_n is
@@ -2958,6 +3157,10 @@ class DeepMultiPlasticNet(MultiPlasticNetBase):
             if reg > 0:
                 objective = loss + reg * per_layer.mean()
         params = self._trainable_params()
+        if self.row_gain_signal == 'task':
+            # learned_row_gain: the preference rows are differentiated with the rest
+            # (their penalty acts in row_pref_step, the same for every rule).
+            params = {**params, **self._row_pref_params()}
         if _cuda:
             torch.cuda.synchronize()
         _t1 = time.perf_counter()
@@ -3273,7 +3476,8 @@ class DeepMultiPlasticNet(MultiPlasticNetBase):
                 grad_t, proposed_input_trace = self._input_mtrace_step(
                     input_trace, features, self.act_fn_p(embed_pre), x_in[0], post0,
                     phi_p[0], ell_h[1], *eta_lam[0],
-                    winners=norm[0][1].winners if norm[0][1] is not None else None)
+                    winners=norm[0][1].winners if norm[0][1] is not None else None,
+                    gain=norm[0][1].gain if norm[0][1] is not None else None)
                 grad_input += grad_t
                 if boundary_extra is not None:
                     # ell_h[1] carried the penalty on the layers above through the
@@ -3491,20 +3695,47 @@ class DeepMultiPlasticNet(MultiPlasticNetBase):
             # local head's error (the heads are untrained under bptt anyway).
             kwargs = dict(kwargs, use_local_heads=False)
         other = self._grads_for_rule(other_rule, inputs, labels, masks, **kwargs)
+        if other_rule == 'bptt':
+            self._bptt_splice = other     # the preference rows may need the same pass
         for k in ('W_in', 'b_in'):
             if k in grads and k in other:
                 grads[k] = other[k]
         return grads
 
+    def _apply_row_pref_signal(self, grads, inputs, labels, masks, **kwargs):
+        """Give a local pass the task gradient of the preference rows (learned_row_gain).
+
+        The rows have no local rule: under row_gain_signal='task' a local run takes
+        their gradient from a BPTT pass, as input_mode='exact' does for the embedding,
+        and one pass serves both. That run is then a hybrid. BPTT produced the
+        gradient itself; under 'none' no rule gives the rows a task gradient and a
+        local run stays local."""
+        prefs = self._row_pref_params()
+        if not prefs or self.row_gain_signal != 'task' or all(name in grads for name in prefs):
+            return grads
+        other = getattr(self, '_bptt_splice', None)
+        if other is None:
+            other = self._grads_for_rule('bptt', inputs, labels, masks, **kwargs)
+        for name in prefs:
+            grads[name] = other[name]
+        return grads
+
     def sequence_gradients(self, inputs, labels, masks, **kwargs):
         """Dispatch on self.learning_rule; write grads into each param's .grad.
         Input modes exact/three_factor may splice W_in/b_in from another pass.
-        diag_mtrace/paired run inside the selected pass and leave BPTT unchanged."""
+        diag_mtrace/paired run inside the selected pass and leave BPTT unchanged.
+        Under learned_row_gain the preference rows get the task gradient in .grad
+        (or None under row_gain_signal='none'); row_pref_step consumes it."""
+        self._bptt_splice = None
         grads = self._grads_for_rule(self.learning_rule, inputs, labels, masks, **kwargs)
         grads = self._apply_input_mode(grads, inputs, labels, masks, **kwargs)
+        grads = self._apply_row_pref_signal(grads, inputs, labels, masks, **kwargs)
+        self._bptt_splice = None
 
         for name, p in self._trainable_params().items():
             p.grad = grads[name].clone()
+        for name, p in self._row_pref_params().items():
+            p.grad = grads[name].clone() if name in grads else None
         # Local readout heads are trained only by the local passes: bptt produces no
         # head gradient, so its heads get .grad=None (also CLEARING any gradient left
         # by an earlier local pass on the same model) and the optimizer skips them.

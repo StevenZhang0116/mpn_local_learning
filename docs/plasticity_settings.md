@@ -141,8 +141,264 @@ python scripts/training/train_mpn.py --task twohop_K4_d15 --hidden 128 128 --no-
 Repeat the command with `--coactivation-reg 0` for the control. The penalty lowers what
 it measures: in a 400-step check of this command at `--hidden 32 32`, `R` of the second MP
 layer's input went from 0.94 to between 0.005 and 0.014 under the three rules, and of the
-first from 0.92 to between 0.25 and 0.34. Its effect on accuracy, and on the gap between
-`local_diag_rflo` and `local_exact_rowlocal`, has not been measured.
+first from 0.92 to between 0.25 and 0.34.
+
+What that does to the gap between `local_diag_rflo` and `local_exact_rowlocal` was
+measured in the same setting with `local_diag_rflo` alone, seeds 0 to 2, 400 steps,
+`BETA` 0 against 1, on the task-loss gradients of the 384 validation trials (means over
+the seeds):
+
+| | `R`, layer 1 | `R`, layer 2 | RFLO vs row-local, `W` of layer 1 | of layer 2 |
+|---|---|---|---|---|
+| `BETA = 0` | 0.92 | 0.91 | 0.21 | 0.35 |
+| `BETA = 1` | 0.48 | 0.0065 | 0.24 | 0.0099 |
+
+The last two columns are `|G_rflo - G_rowlocal| / |G_rowlocal|`. The second layer's
+difference falls with its `R`, as the derivation says. The way the network gets there is
+narrower than one input per unit: under dense routing all units of a layer read the same
+vector, so a small `R` means one shared component. In all three seeds a single input
+channel of the second layer is the largest in every trial at every step before the query,
+holds 99.2 % of the input's squared norm on the steps that show a pair (99.9 % on blank
+steps) and is nearly constant (-0.88 with a standard deviation of 0.05). The overall
+difference is weighted by the gradient's squared norm and that channel's column holds
+99.9 % of it: there the difference is 0.0003, and over the other 31 columns it is 0.30,
+against 0.36 without the penalty. Accuracy is at chance in both arms at 400 steps (0.22
+and 0.20, chance 0.25), so the check says nothing about learning. A per-unit version of
+the same idea is the next section.
+
+## Learned per-row input gains (`--mp-input-routing learned_row_gain`)
+
+`fixed_random_top1` gives every unit one input, chosen at random before training. This
+routing starts from the dense layer and lets each unit narrow its own input during
+training. Every MP layer gets a matrix of preferences `P` (`n_out` by `n_in`, saved as
+`mp_layers.<n>.row_pref`) whose rows lie on the simplex (`p_ij >= 0`, `sum_j p_ij = 1`),
+and unit `i` reads the input through gains of its own:
+
+```text
+g_ij = p_ij / max_k p_ik          u_ij(t) = g_ij * x_j(t)
+```
+
+The read, the Hebbian write and every eligibility trace use `u` where they used `x`; the
+residual skip carries `x` itself. The two ends are networks the repository already has:
+
+- Uniform rows give `g = 1`, the dense layer. The network starts next to it: the rows are
+  uniform up to a 1 % perturbation that breaks ties, drawn from a generator of their own,
+  so every other parameter starts bitwise as in the dense network of the same seed.
+- A one-hot row is a row of `fixed_random_top1`. For such a row `local_diag_rflo` has the
+  exact row-local eligibility (with the RFLO gain cap off), whichever inputs the other
+  rows read and whether or not two rows share a channel. A row that still mixes inputs is
+  approximated as in the dense layer.
+
+### The penalty
+
+```text
+R(P) = mean_i (1 - sum_j p_ij^2)  +  GAMMA * mean_j (sum_i p_ij - n_out / n_in)^2
+```
+
+The first term is zero when every row is one-hot. The second is zero when the rows share
+the input channels evenly; without it nothing keeps two rows off the same channel. With
+equal widths both vanish at a permutation matrix. The objective is the task loss plus
+`BETA` times the sum of `R` over the MP layers: `--row-gain-reg BETA` (default 0) and
+`--row-gain-balance GAMMA` (default 1).
+
+### How the rows are updated
+
+The rows are not in the Adam optimizer. After every optimizer step they take one
+projected gradient step,
+
+```text
+P <- project(P - LR * (task gradient + BETA * dR/dP))
+```
+
+where the projection is the Euclidean one onto each row's simplex, which produces exact
+zeros, and `--row-gain-lr LR` defaults to 0.01. Adam divides a step by the running size
+of the gradient: any `BETA > 0` would then concentrate the rows at a speed set by the
+learning rate alone, and gradient noise would move them as far as a consistent gradient.
+With the plain step, `BETA` weighs the penalty against the task and `LR` sets the speed
+of both. The task gradient of the rows of all layers is clipped as a group of its own at
+the run's threshold, and weight decay does not act on the rows.
+
+Under the penalty's first term alone, and while every entry of a row is positive, the
+row's distance from uniform grows by the factor `1 + 2 * LR * BETA / n_out` per step: by
+`e` every `n_out / (2 * LR * BETA)` steps. At the default `GAMMA` the second term shrinks
+the part of the deviation that all rows share, and it leaves that rate to the rest.
+
+`--row-gain-signal` chooses whether the rows see the task:
+
+| Value | The rows descend | A local run stays local |
+|---|---|---|
+| `task` (default) | the task loss and the penalty | no: the rows' task gradient is BPTT's |
+| `none` | the penalty alone | yes |
+
+No local rule produces a gradient for the rows. Under `task`, `bptt` takes it by autograd
+and a local rule takes it from one BPTT pass per step, the way `--input-mode exact` takes
+the embedding's; with both, one pass serves both. The per-rule summary line of the log
+then ends in `row_pref=BPTT pass (hybrid)`. Under `none` the rows follow the same path
+under every rule and whatever the task. It is the control that separates a mask reached
+gradually from a mask the task chose.
+
+### What a run records
+
+- Each record prints, under the rule's row,
+  `row gains  L0: sum p^2=... one-hot=... channels=... grad task/penalty=.../...` with one
+  group per MP layer: `sum_j p_ij^2` averaged over the rows (`1 / n_in` for uniform rows,
+  1 when all are one-hot), the share of rows with a single nonzero entry, the number of
+  input channels that are some row's largest, and the norms of the two terms of the step
+  just taken (the task gradient after clipping, and `BETA * dR/dP`), each without its mean
+  over a row. The first three describe the rows after that step.
+- The `.npz` holds the curves as `runs__<rule>__row_<name>_L<n>`, with `mean__` and
+  `std__`, for `<name>` in `concentration`, `one_hot`, `channels`, `penalty_rows`,
+  `penalty_columns`, `task_grad` and `penalty_grad`.
+- The four options are saved as `row_gain_reg`, `row_gain_balance`, `row_gain_lr` and
+  `row_gain_signal` in `net_params` (config JSON and checkpoints), at the top level of the
+  config JSON and in the `.npz`. The legacy tag gains `_rows-b<BETA>-g<GAMMA>-lr<LR>`,
+  with `-notask` under `none`. Under any other routing none of these exists, and passing
+  one of the flags is an error.
+- For `local_diag_rflo`, the `cos W<top>` column of `--grad-align` is its agreement with
+  the exact gradient in the top MP layer, where row-local is BPTT, at every record.
+  `scripts/analysis/row_gain_check.py` compares the rules layer by layer in a saved run
+  ([analysis_scripts.md](analysis_scripts.md#rflo-against-row-local-under-learned_row_gain)).
+
+### What is exact, and what it needs
+
+`tests/test_learned_row_gain.py` compares, in float64:
+
+- uniform rows with the dense network and one-hot rows with `fixed_random_top1` of the
+  same assignment: outputs and every gradient of the four rules, with and without the
+  residual, with `--cross-layer-steps 1`, `--mp-input-norm rms`, `--mp-type add`, each
+  `--input-mode`, unequal widths and `--rflo-trace-rho`;
+- rows in between with the dense network that has weights `g * W` and per-synapse write
+  rates `g * eta` (`g^2 * eta` for the additive type), which is the same network: outputs
+  and every gradient of the four rules, under each of those options;
+- BPTT's gradient of the rows with finite differences, each row's largest entry included;
+- row-local with BPTT in the top MP layer for any rows, and in every layer at two steps
+  under `--cross-layer-steps 1`;
+- `local_diag_rflo` with row-local on the one-hot rows of a layer whose other rows are
+  not.
+
+The routing requires `--net dmpn` and the `exact_spatial` signal. It is refused with
+`--mp-chains`, with `--coactivation-reg`, with random feedback (`layerwise_fa`, `dfa`,
+`--dfa`) and with the local readout heads (`local_readout`, `mixed`): none of those
+combinations has a comparison test. `--mp-weight-init-scale active_fanin` leaves the
+initial weights at their dense values, since every row starts with all its inputs.
+
+Not included: a local rule for the rows themselves, and the chain computation for a
+network whose rows have all become one-hot.
+
+### A 400-step check
+
+`twohop_K4_d15`, `--hidden 32 32 --no-residual --eta 0.3 --lam 0.99 --input-mode match`,
+three rules, seed 0, on a CPU node, nothing saved. `--row-gain-reg 40 --row-gain-lr 0.01`
+is far stronger than a training run would use: it was chosen so that the rows concentrate
+within the 400 steps (`n_out / (2 * LR * BETA)` = 40 steps).
+
+| `--row-gain-signal` | Rule | `sum p^2` at step 399, layer 1 / layer 2 | One-hot rows | Channels in use, of 32 |
+|---|---|---|---|---|
+| `task` | BPTT | 0.98 / 0.90 | 94 % / 72 % | 32 / 30 |
+| `task` | direct | 0.93 / 0.99 | 81 % / 94 % | 31 / 32 |
+| `task` | diagonal RFLO | 0.93 / 0.99 | 81 % / 94 % | 31 / 32 |
+| `none` | all three | 0.57 / 0.48 | 9 % / 3 % | 28 / 27 |
+
+- Under `none` the three rules record the same values at every step, and `sum p^2 - 1/n`
+  grows at 0.0494 to 0.0496 per step between steps 25 and 175, against `4 * LR * BETA /
+  n_out` = 0.05: the distance from uniform grows by `e` every 40 steps, as predicted.
+- Under `task` the rows are ahead: in the first MP layer `sum p^2` passes 0.1 near step
+  145 under BPTT, against step 255 under `none`. The task gradient moves the rows further
+  from uniform in the first steps than the initial perturbation does, and the penalty
+  amplifies what it finds.
+- The two terms of the step change places. The rows' task gradient has norm 2.0 per layer
+  at the first step, 0.2 to 0.7 over the next 75 and 0.005 to 0.02 once the rows are
+  concentrated: the gain's derivative holds `1 / max_k p_ik`, which falls from `n_in` to
+  1. The penalty's term grows from 0.08 to 14. At this `BETA` the rows are driven by the
+  penalty from about step 50 on.
+- Without the penalty (`--row-gain-reg 0`, `task`, BPTT), 400 steps at `--row-gain-lr
+  0.01` move a row's distance from uniform to about 12 % of the row's norm, and at 0.001
+  to about 2.5 %. A random walk with the logged step sizes would give a distance of
+  0.016 where 0.02 was found, which suggests that at this stage the rows' task gradient
+  is mostly uncorrelated from batch to batch; that was not measured directly. With the
+  rows almost still (`--row-gain-lr` 0.0001 or 0.001) the norm stays at 0.5 to 2.3 after
+  the first step, against 0.3 to 1.1 at 0.01, so part of the gradient seems to be
+  removed by a small move of the rows. At `--hidden 128 128` and 0.01 the norm is the
+  same size (0.3 to 1.2 per layer after the first steps), which is what the default of
+  0.01 rests on: a gain changes by about half a percent per step.
+- Validation accuracy stays near chance (0.19 to 0.33, chance 0.25) through the 400
+  steps of the penalized runs, while the three runs without the penalty are at 0.36 to
+  0.50 at steps 350 and 399. Rows that concentrate this early leave a network that is
+  close to top-1 for most of the 400 steps. The check exercises the code path and says
+  nothing about what a slower schedule learns.
+
+Milliseconds per training step, by rule (BPTT / direct / diagonal RFLO):
+
+| Routing | CPU node, width 32, `match` | `exact` | One A100, width 128, `exact` | width 256, `exact` |
+|---|---|---|---|---|
+| `dense` | 70 / 77 / 116 | 70 / 148 / 187 | 33 / 71 / 87 | 68 / 146 / 197 |
+| `fixed_random_top1` | 85 / 97 / 136 | 87 / 183 / 224 | 35 / 78 / 94 | 85 / 187 / 242 |
+| `learned_row_gain`, `none` | 76 / 86 / 125 | 78 / 163 / 204 | 33 / 73 / 88 | 88 / 192 / 247 |
+| `learned_row_gain`, `task` | 83 / 168 / 208 | 83 / 167 / 207 | 39 / 78 / 94 | 95 / 199 / 254 |
+
+Under `--input-mode match` the `task` signal adds one BPTT pass to each local rule. Under
+`--input-mode exact` that pass is already there and the signal costs a few percent. The
+three rules together take 0.21 s per step at width 128 and 0.55 s at width 256 on the
+A100, against 0.19 s and 0.41 s for the dense network. The figures are means over
+windows of 20 steps in `float32`; the alignment diagnostic is outside these timers.
+
+### Comparison with the fixed routing
+
+The question the routing was built for is whether rows that narrow during training reach
+a two-hop solution in fewer steps than a random assignment fixed at step 0. At
+`twohop_K4_d15` and width 128 that assignment held two-hop above 0.9 from step 22600
+under BPTT, diagonal RFLO followed it and `local_direct` stalled at 0.66
+([fixed_random_top1_twohop.md](fixed_random_top1_twohop.md)). Four arms with the same
+seed answer it: `dense`, `fixed_random_top1`, and `learned_row_gain` with `task` and with
+`none`. The `fixed_random_top1` arm at width 128 is that saved run,
+`dmpn_twohop_K4_d15_20261129_211727_8e51f9ad4bc5` (30000 steps, the three rules,
+`--mp-weight-init-scale active_fanin`); the other three are
+
+```bash
+python scripts/training/train_mpn.py --task twohop_K4_d15 --hidden 128 128 --no-residual \
+  --eta 0.3 --lam 0.99 --mp-input-routing dense \
+  --local-bias-mode exact --cross-layer-steps 0 --input-mode exact \
+  --rules bptt local_direct local_diag_rflo \
+  --optimizer adam --lr 0.001 --lr-schedule constant --steps 30000 --runs 1 --seed 0
+```
+
+and the same command with `--mp-input-routing dense` replaced by
+
+```bash
+  --mp-input-routing learned_row_gain --row-gain-reg 6.4 --row-gain-signal task
+  --mp-input-routing learned_row_gain --row-gain-reg 6.4 --row-gain-signal none
+```
+
+With the default `--row-gain-lr 0.01`, `--row-gain-reg 6.4` makes a row's distance from
+uniform grow by `e` every 1000 steps at width 128. Under `none` nothing but the penalty
+moves the rows, so their path is known before the run. Iterating the row update alone
+(the rows of seed 0, `float32`, no forward pass) gives, as ranges over the two MP layers:
+
+| Width, `BETA` | Steps per e-fold | `sum p^2` passes 0.1 | 0.5 | 0.9 | Every row one-hot from | Channels at the end |
+|---|---|---|---|---|---|---|
+| 128, 6.4 | 1000 | 9100 | 12500 to 12900 | 15500 to 16000 | 21600 to 21900 | 128 / 128 |
+| 128, 12.8 | 500 | 4600 | 6200 to 6500 | 7800 to 8000 | 10800 to 11200 | 128 / 128 |
+| 32, 40 | 40 | 257 | 387 to 404 | 487 to 508 | 586 to 620 | 32 / 32 |
+
+- The rows end at a permutation in every case: each input channel is read by exactly one
+  unit, as under `fixed_random_top1` with equal widths.
+- The last line is the `none` arm of the 400-step check, whose logged rows it reproduces
+  to the five printed digits at every common record step.
+- At a fixed width the step numbers scale with `1 / BETA`: doubling it halved them to
+  within 2 %. They do not carry from one width to another in e-folds (all rows are
+  one-hot after 22 at width 128, after 15 at width 32).
+- Under `task` the rows were 2.75 e-folds ahead in the 400-step check. The lead at
+  width 128 has not been measured.
+
+So at `--row-gain-reg 6.4` the rows of the `none` arm stay within 10 % of uniform in
+`sum p^2` for the first 4000 steps, narrow between steps 4000 and 16000, and are all
+one-hot for the last 8000 of the 30000 steps. Whether that schedule is a good one is part
+of what the runs measure.
+
+To read: the step at which two-hop validation accuracy passes 0.9 in each arm, where
+`one-hot` reaches 1 in the two learned arms, whether accuracy holds through the
+concentration, and `task` against `none`. `--input-mode exact` gives the local rules the
+BPTT gradient of the embedding, as in the saved runs, so the `task` arm shares that pass.
 
 ## Modulation decay (`--lam`)
 

@@ -58,6 +58,7 @@ signal. They changed in October 2026; old runs used the previous column. The
 so under any top-1 routing (`top1_abs`, `cyclic_top1`, `row_top1_abs`,
 `fixed_random_top1`), with the RFLO trace-gain cap off (`--rflo-trace-rho` unset, the
 default), `local_diag_rflo` equals `local_exact_rowlocal` on biases as well as weights.
+Under `learned_row_gain` the same holds for the rows whose preference has become one-hot.
 `match` gives each rule its own level of locality, and `direct` drops the
 bias trace for both. `local_direct` and BPTT always keep their native bias updates,
 and the `--dfa` preset selects `direct`.
@@ -95,6 +96,13 @@ takes the `exact_spatial` row with `--cross-layer-steps 0`.
 ([plasticity_settings.md](plasticity_settings.md#co-activation-penalty-on-mp-layer-inputs---coactivation-reg)),
 takes the `exact_spatial` row with either `--cross-layer-steps`: its gradient enters the
 same-time signal at each layer boundary and needs that pathway as it is.
+
+`--mp-input-routing learned_row_gain`, the learned per-row input gains
+([plasticity_settings.md](plasticity_settings.md#learned-per-row-input-gains---mp-input-routing-learned_row_gain)),
+takes the `exact_spatial` row with either `--cross-layer-steps` as well. Under its default
+`--row-gain-signal task` a local run takes the task gradient of the preference rows from
+a BPTT pass and is a hybrid, like `--input-mode exact`; `--row-gain-signal none` keeps
+it local.
 
 `--input-mode exact` under a global signal and `--input-mode three_factor` under `bptt`
 are hybrids (a BPTT embedding gradient in a local run, or a local embedding rule in the

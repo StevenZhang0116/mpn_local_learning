@@ -43,10 +43,12 @@ Readout gradients are always exact. `--mp-type mult` (default) uses
   `illustrations/` holds the scripts that draw a task and the figures they write.
 - `scripts/analysis/` — analyses that train: `embedding_credit_paths.py` (which
   Hebbian writes must carry credit to the input embedding) and `top1_chains.py` (a
-  `fixed_random_top1` network trained as the independent chains it is); and one that
-  reads saved networks: `contextdelaydm_errors.py` (where the angle accuracy of a
-  `contextdelaydm` run is lost). `illustrations/` holds the script that draws a
-  `fixed_random_top1` network as its chains, and the figure it writes.
+  `fixed_random_top1` network trained as the independent chains it is); and
+  two that read saved networks: `contextdelaydm_errors.py` (where the angle accuracy of
+  a `contextdelaydm` run is lost) and `row_gain_check.py` (diagonal RFLO against the
+  exact row-local gradient in a `learned_row_gain` run). `illustrations/` holds the
+  script that draws a `fixed_random_top1` network as its chains, and the figure it
+  writes.
 - `notebooks/` — standalone analysis scripts (trained-network figures, MPN-vs-RNN curves).
 - `tests/` — rule-correctness and integration tests; see [tests/README.md](tests/README.md).
 - `docs/` — the detailed documentation indexed below.
@@ -188,6 +190,19 @@ before each trial's last scored step. The training log reports the measure per l
 `--coactivation-reg 0` reports it without penalizing. See
 [docs/plasticity_settings.md](docs/plasticity_settings.md#co-activation-penalty-on-mp-layer-inputs---coactivation-reg).
 
+With `--mp-input-routing learned_row_gain`, each postsynaptic neuron learns which input it
+keeps. Row `i` of an MP layer reads `g_ij * x_j` with gains `g = p / max(p)` from a
+preference row `p` on the simplex, in the read, the Hebbian write and the eligibility. The
+rows start uniform, where the layer is the dense one, and a penalty
+(`--row-gain-reg BETA`) moves them toward one-hot rows spread evenly over the inputs,
+where it is a `fixed_random_top1` layer whose assignment training chose. A one-hot row has
+the exact diagonal eligibility of the top-1 routings; a row still mixing inputs is
+approximated. The rows are updated by a projected gradient step of their own
+(`--row-gain-lr`), with the task gradient taken by BPTT (`--row-gain-signal task`, a
+hybrid in a local run) or with the penalty alone (`none`). The training log reports, per
+layer, how concentrated the rows are. See
+[docs/plasticity_settings.md](docs/plasticity_settings.md#learned-per-row-input-gains---mp-input-routing-learned_row_gain).
+
 The default `--mp-weight-init-scale legacy` uses the original MP weight
 initialization. With `--mp-weight-init-scale active_fanin`, each MP layer
 multiplies its initial weights by `sqrt(input_width / active_inputs_per_row)`.
@@ -228,7 +243,7 @@ python scripts/training/train_mpn.py --net dmpn --task wh_mid --hidden 16 16 \
 | Local readout heads, `--head-lr-mult`, `--lr-schedule` | [docs/local_readout_heads.md](docs/local_readout_heads.md) |
 | `--input-mode` (`diag_mtrace`, `paired`) | [docs/input_modes.md](docs/input_modes.md) |
 | Input-trace derivation and limitations | [docs/input_modulation_trace.md](docs/input_modulation_trace.md) |
-| `--mp-type`, modulation bounds, `--optimizer`, `--weight-decay`, `--coactivation-reg`, `--lam`, `--eta`, `--rflo-trace-rho`, `--residual-scale` | [docs/plasticity_settings.md](docs/plasticity_settings.md) |
+| `--mp-type`, modulation bounds, `--optimizer`, `--weight-decay`, `--coactivation-reg`, `--mp-input-routing learned_row_gain`, `--lam`, `--eta`, `--rflo-trace-rho`, `--residual-scale` | [docs/plasticity_settings.md](docs/plasticity_settings.md) |
 | Additive MPN equations and tests | [docs/additive_mpn.md](docs/additive_mpn.md) |
 | `--mp-input-norm rms`: equations, trace-gain measurements | [docs/mp_input_norm.md](docs/mp_input_norm.md) |
 | Analysis scripts in `notebooks/` and `scripts/analysis/` | [docs/analysis_scripts.md](docs/analysis_scripts.md) |
